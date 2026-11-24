@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>济济一讲</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="titlebar">
+      <div class="brand-mark" aria-hidden="true">
+        <i data-lucide="captions"></i>
+      </div>
+      <div class="brand-copy">
+        <strong>济济一讲</strong>
+        <span id="titlebar-file">本地录播课学习工作台</span>
+      </div>
+      <div class="app-status">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>本地工作区</span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="panel video-panel" aria-labelledby="video-heading">
+        <header class="panel-head">
+          <div class="head-copy">
+            <h1 id="video-heading">视频播放</h1>
+            <p id="video-file">未选择视频</p>
+          </div>
+          <span id="job-status" class="job-status">就绪</span>
+          <button id="open-video" class="text-button" type="button">
+            <i data-lucide="folder-open" aria-hidden="true"></i>
+            打开视频
+          </button>
+          <button id="process-video" class="primary-button" type="button">
+            <i data-lucide="sparkles" aria-hidden="true"></i>
+            边看边生成
+          </button>
+        </header>
+
+        <div id="job-progress" class="job-progress" hidden>
+          <div class="progress-track" role="progressbar" aria-label="生成进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <span id="progress-value"></span>
+          </div>
+        </div>
+
+        <div id="video-stage" class="video-stage">
+          <video id="video-player" playsinline preload="metadata"></video>
+          <div id="video-empty" class="video-empty">
+            <span class="empty-icon"><i data-lucide="video" aria-hidden="true"></i></span>
+            <strong>打开一段课程视频</strong>
+            <p>支持本地视频、课程录像和视频链接</p>
+            <button id="empty-open-video" class="secondary-button" type="button">选择视频</button>
+          </div>
+
+          <div class="video-controls">
+            <button id="play-toggle" class="icon-button" type="button" aria-label="播放视频">
+              <i data-lucide="play" aria-hidden="true"></i>
+            </button>
+            <span id="current-time" class="timecode">00:00</span>
+            <input id="seek" class="seek" type="range" min="0" max="0" value="0" step="0.1" aria-label="视频进度">
+            <span id="duration" class="timecode">00:00</span>
+            <div class="volume-control">
+              <input id="volume" class="volume" type="range" min="0" max="1" value="1" step="0.01" aria-label="音量">
+              <button id="mute-toggle" class="icon-button" type="button" aria-label="静音">
+                <i data-lucide="volume-2" aria-hidden="true"></i>
+              </button>
+            </div>
+            <button id="fullscreen" class="icon-button" type="button" aria-label="全屏">
+              <i data-lucide="maximize" aria-hidden="true"></i>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel timestamps-panel" aria-labelledby="timestamps-heading">
+        <header class="panel-head">
+          <h2 id="timestamps-heading">时间戳</h2>
+          <span id="timestamp-count" class="head-meta">正在梳理</span>
+        </header>
+        <div id="timestamp-list" class="timestamp-list" role="group" aria-label="课程时间戳">
+          <div id="timestamp-empty" class="list-empty">
+            AI 正在梳理课程主线，完成后显示章节时间轴。
+          </div>
+        </div>
+      </section>
+
+      <section class="panel notes-panel" aria-labelledby="notes-heading">
+        <header class="panel-head">
+          <h2 id="notes-heading">笔记预览与提问</h2>
+          <span id="note-status" class="head-meta">等待生成</span>
+          <button id="open-pdf" class="text-button" type="button" disabled>
+            <i data-lucide="file-text" aria-hidden="true"></i>
+            打开 PDF
+          </button>
+        </header>
+
+        <div id="note-content" class="note-content">
+          <div class="note-empty">
+            <span class="empty-icon"><i data-lucide="notebook-pen" aria-hidden="true"></i></span>
+            <strong>还没有课程笔记</strong>
+            <p>选择视频后点击“边看边生成”，课程结构和精炼讲义会显示在这里。</p>
+          </div>
+        </div>
+
+        <form id="ask-form" class="ask-form">
+          <label for="ask-input">针对当前笔记提问</label>
+          <div class="ask-row">
+            <input id="ask-input" type="text" placeholder="例如：为什么这里只依赖前两个状态？" autocomplete="off">
+            <button id="ask-button" class="primary-button" type="submit">
+              <i data-lucide="send" aria-hidden="true"></i>
+              提问
+            </button>
+          </div>
+          <div id="answer" class="answer" aria-live="polite">
+            <span class="answer-mark" aria-hidden="true">AI</span>
+            <p>回答会结合当前时间戳附近的转写和画面内容。</p>
+          </div>
+        </form>
+      </section>
+
+      <section class="panel api-panel" aria-labelledby="api-heading">
+        <header class="panel-head api-head">
+          <div class="api-head-copy">
+            <h2 id="api-heading">API 配置</h2>
+            <span id="api-summary">尚未配置模型 API</span>
+          </div>
+          <span id="api-status" class="api-status">
+            <span class="status-dot" aria-hidden="true"></span>
+            统一模型
+          </span>
+          <button id="api-toggle" class="api-toggle" type="button" aria-expanded="false" aria-controls="api-content" aria-label="展开 API 配置">
+            <span id="api-toggle-label">展开</span>
+            <i data-lucide="chevron-down" aria-hidden="true"></i>
+          </button>
+        </header>
+
+        <div id="api-content" class="api-content" hidden>
+          <div class="api-section">
+            <div class="api-section-head">
+              <strong>统一模型 API</strong>
+              <span>文本和图片共用同一套配置</span>
+            </div>
+            <div class="api-grid api-grid-text">
+              <label>
+                <span>服务商</span>
+                <select id="llm-provider">
+                  <option value="DeepSeek">DeepSeek</option>
+                  <option value="OpenAI 兼容">OpenAI 兼容</option>
+                </select>
+              </label>
+              <div class="model-field">
+                <label for="llm-model"><span>模型</span></label>
+                <div class="model-input-wrap">
+                  <input id="llm-model" type="text" placeholder="deepseek-chat 或 qwen3-vl:4b" autocomplete="off" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="llm-model-menu" aria-describedby="model-detect-state">
+                  <button id="model-menu-toggle" class="model-menu-toggle" type="button" aria-label="展开可用模型列表" aria-expanded="false" aria-controls="llm-model-menu">
+                    <i data-lucide="chevron-down" aria-hidden="true"></i>
+                  </button>
+                  <div id="llm-model-menu" class="model-menu" role="listbox" aria-label="可用模型" hidden></div>
+                </div>
+                <small id="model-detect-state" class="model-detect-state" role="status" aria-live="polite">
+                  填写 Base URL 和 API Key 后自动获取可用模型
+                </small>
+              </div>
+              <label class="field-wide">
+                <span>Base URL</span>
+                <input id="llm-base-url" type="url" placeholder="https://api.deepseek.com/v1">
+              </label>
+              <label class="field-wide">
+                <span>API Key</span>
+                <input id="llm-api-key" type="password" placeholder="留空则保留已保存的 Key" autocomplete="off">
+              </label>
+            </div>
+            <div class="api-actions">
+              <span id="llm-key-state" class="field-note">尚未保存 Key</span>
+              <button id="test-llm" class="secondary-button" type="button">测试模型</button>
+            </div>
+            <p class="api-hint">
+              如果该模型不能识别图片，仍然能正常使用，但画面理解会被跳过，生成效果会变差。
+            </p>
+          </div>
+
+          <div class="api-section">
+            <div class="api-section-head">
+              <strong>视频理解</strong>
+              <span>使用上方模型分析关键画面</span>
+            </div>
+            <label class="toggle-field">
+              <input id="vision-enabled" type="checkbox">
+              <span>分析关键画面</span>
+            </label>
+            <div class="api-actions">
+              <span id="vision-state" class="field-note">使用统一模型识别关键画面</span>
+            </div>
+            <p class="api-hint">
+              关闭后只使用音频转写；开启但模型不支持图片时，会自动跳过画面分析。
+            </p>
+          </div>
+
+          <div class="api-section api-section-asr">
+            <div class="api-section-head">
+              <strong>语音转写</strong>
+              <span>默认使用项目自带 Whisper</span>
+            </div>
+            <label class="asr-field">
+              <span>转写引擎</span>
+              <select id="asr-engine">
+                <option value="local">本地 Whisper</option>
+                <option value="cloud">云端转写</option>
+              </select>
+            </label>
+            <div id="asr-cloud-fields" class="asr-cloud-fields" hidden>
+              <label>
+                <span>云端 Base URL</span>
+                <input id="asr-cloud-base-url" type="url" placeholder="https://api.siliconflow.cn/v1">
+              </label>
+              <label>
+                <span>云端模型</span>
+                <input id="asr-cloud-model" type="text" placeholder="FunAudioLLM/SenseVoiceSmall">
+              </label>
+              <label>
+                <span>云端 API Key</span>
+                <input id="asr-cloud-api-key" type="password" placeholder="留空则保留已保存的 Key" autocomplete="off">
+              </label>
+              <span id="asr-cloud-key-state" class="field-note">尚未保存云端 Key</span>
+            </div>
+          </div>
+
+          <div class="api-footer">
+            <span id="config-message" class="field-note">配置只保存在本机</span>
+            <button id="open-output" class="secondary-button" type="button">
+              <i data-lucide="folder-open" aria-hidden="true"></i>
+              输出文件夹
+            </button>
+            <button id="save-config" class="primary-button" type="button">保存配置</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <dialog id="source-dialog" class="source-dialog">
+    <form method="dialog" class="dialog-card">
+      <header>
+        <div>
+          <h2>打开课程视频</h2>
+          <p>选择本地文件，或粘贴课程视频链接。</p>
+        </div>
+        <button class="icon-button" value="cancel" aria-label="关闭">
+          <i data-lucide="x" aria-hidden="true"></i>
+        </button>
+      </header>
+      <button id="browse-local" class="local-picker" type="button">
+        <span class="picker-icon"><i data-lucide="folder-open" aria-hidden="true"></i></span>
+        <span>
+          <strong>浏览本地视频</strong>
+          <small>MP4、MKV、MOV、WebM 等格式</small>
+        </span>
+        <i data-lucide="chevron-right" aria-hidden="true"></i>
+      </button>
+      <div class="dialog-divider"><span>或者使用视频链接</span></div>
+      <label class="url-field">
+        <span>视频 URL</span>
+        <input id="video-url" type="url" placeholder="https://...">
+      </label>
+      <footer>
+        <button class="secondary-button" value="cancel">取消</button>
+        <button id="use-url" class="primary-button" type="button">使用链接</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <script src="/assets/lucide.min.js"></script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

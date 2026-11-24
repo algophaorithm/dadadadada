@@ -22,7 +22,7 @@ PY37 = sys.version_info[0] == 3 and sys.version_info[1] == 7
 ROOT = os.path.dirname(os.path.abspath(__file__))
 LIB = os.path.join(ROOT, "lib")
 CONFIG_PATH = os.path.join(ROOT, "config.json")
-OUTPUT_DIR = os.path.join(ROOT, "讲义输出")
+OUTPUT_DIR = os.path.join(ROOT, "output")
 CHUNK_SECONDS = 600          # 每个转写分片 10 分钟
 ASR_MAX_RETRY = 3
 LLM_MAX_RETRY = 3
@@ -36,8 +36,7 @@ DEFAULT_CONFIG = {
         },
         "local": {
             "model": "small",
-            "language": "zh",
-            "hotwords": ""
+            "language": "zh"
         }
     },
     "llm": {
@@ -104,6 +103,7 @@ def acquire(source, workdir, name):
         "outtmpl": outtmpl,
         "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
         "merge_output_format": "mp4",
+        "ffmpeg_location": ffmpeg_exe(),
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
@@ -189,7 +189,6 @@ def transcribe_local(chunks, local_cfg):
         os.remove(tmp_json)
     cmd = [py, script, "--chunks"] + chunks + ["--model", local_cfg.get("model", "small"),
                                               "--language", local_cfg.get("language", "zh"),
-                                              "--hotwords", local_cfg.get("hotwords", ""),
                                               "--out", tmp_json]
     log("本地转写中（CPU 较慢，请耐心等待）...")
     res = subprocess.run(cmd, stdout=sys.stdout, stderr=sys.stderr)

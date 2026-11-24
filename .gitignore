@@ -1,13 +1,17 @@
-# 运行时与依赖（体积大，不入库，见 README 或打包脚本）
+__pycache__/
+*.py[cod]
+.edge-profile/
+.venv/
+venv/
+.env
+
 runtime/
 tools/
-lib/
-__pycache__/
-*.pyc
-
-# 本地输出
+output/
+artifacts/
 讲义输出/
-_local_transcript.json
 
-# 私有配置（含 API Key，首次运行程序会自动生成）
 config.json
+app_state.json
+_local_transcript.json
+*.log

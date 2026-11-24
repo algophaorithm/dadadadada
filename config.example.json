@@ -1,5 +1,6 @@
 {
   "asr": {
+    "engine": "local",
     "cloud": {
       "base_url": "https://api.siliconflow.cn/v1",
       "api_key": "",
@@ -8,13 +9,21 @@
     "local": {
       "model": "small",
       "language": "zh",
-      "hotwords": ""
+      "device": "auto",
+      "beam_size": 3
     }
   },
   "llm": {
+    "provider": "DeepSeek",
     "base_url": "https://api.deepseek.com/v1",
     "api_key": "",
     "model": "deepseek-chat"
   },
-  "chunk_minutes": 10
+  "vision": {
+    "enabled": true,
+    "sample_interval": 90,
+    "max_frames": 24
+  },
+  "chunk_minutes": 10,
+  "live_chunk_seconds": 120
 }

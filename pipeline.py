@@ -1,0 +1,1988 @@
+# -*- coding: utf-8 -*-
+"""Core lecture-to-notes pipeline for 济济一讲."""
+from __future__ import annotations
+
+import base64
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from typing import Callable, Iterable
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+OUTPUT_DIR = os.path.join(ROOT, "output")
+CONFIG_PATH = os.path.join(ROOT, "config.json")
+LOCAL_PYTHON = os.path.join(ROOT, "tools", "python311", "python.exe")
+if not os.path.exists(LOCAL_PYTHON):
+    LOCAL_PYTHON = sys.executable
+TRANSCRIBE_SCRIPT = os.path.join(ROOT, "transcribe_local.py")
+
+DEFAULT_CONFIG = {
+    "asr": {
+        "engine": "local",
+        "cloud": {
+            "base_url": "https://api.siliconflow.cn/v1",
+            "api_key": "",
+            "model": "FunAudioLLM/SenseVoiceSmall",
+        },
+        "local": {
+            "model": (
+                os.path.join(ROOT, "tools", "models", "faster-whisper-small")
+                if os.path.isdir(os.path.join(ROOT, "tools", "models", "faster-whisper-small"))
+                else "small"
+            ),
+            "language": "zh",
+            "device": "auto",
+            "beam_size": 3,
+        },
+    },
+    "llm": {
+        "provider": "DeepSeek",
+        "base_url": "https://api.deepseek.com/v1",
+        "api_key": "",
+        "model": "deepseek-chat",
+    },
+    "vision": {
+        "enabled": True,
+        "sample_interval": 90,
+        "max_frames": 24,
+    },
+    "chunk_minutes": 10,
+    "live_chunk_seconds": 120,
+}
+
+OUTLINE_SYSTEM_PROMPT = (
+    "你是课程内容架构师。你的任务不是逐句摘要，而是先判断这节课究竟在讲什么，"
+    "识别知识主线、内容边界和自然章节。必须只依据提供的课堂转写，不得编造。"
+)
+
+OUTLINE_SINGLE_PROMPT = (
+    "请先完整理解下面这节课，再输出严格 JSON，不要输出 Markdown 代码块或额外解释。\n"
+    "JSON 结构必须为：\n"
+    "{\n"
+    '  "course_title": "准确的课程标题",\n'
+    '  "course_topic": "一句话说明这节课在研究什么",\n'
+    '  "overview": "80-160 字课程导读，先讲整体知识主线",\n'
+    '  "learning_goals": ["3-6 条可检验的学习目标"],\n'
+    '  "chapters": [\n'
+    '    {"start_seconds": 0, "title": "内容主题，不要写第几部分", '
+    '"summary": "本章核心内容，80 字以内", "key_points": ["1-4 个关键点"]}\n'
+    "  ]\n"
+    "}\n"
+    "章节规则：\n"
+    "1. 先归纳主题，再按知识结构划分章节；不要按转写切片、固定分钟数或说话停顿机械切分；\n"
+    "2. 只保留真正有教学意义的主题转换。目标章节数见输入，不要超过上限；\n"
+    "3. 相邻内容若只是同一知识点的定义、图像、例题和补充说明，应合并为一章；\n"
+    "4. 忽略寒暄、口头禅、重复提醒和无信息过渡；\n"
+    "5. start_seconds 必须来自实际内容起点，第一段通常为 0，章节按时间递增；\n"
+    "6. 标题要具体，例如“指数函数与自然指数 e”，不要用“课程内容”“第一部分”等空泛标题。\n\n"
+)
+
+OUTLINE_MAP_PROMPT = (
+    "这是长课程的一部分。请只提取本段中可以作为章节边界的候选主题，输出严格 JSON："
+    '{"topics":[{"start_seconds":0,"title":"具体主题","summary":"本主题在讲什么",'
+    '"key_points":["关键点"]}]}。不要按转写切片机械拆分，只保留有教学意义的主题。\n\n'
+)
+
+OUTLINE_REDUCE_PROMPT = (
+    "下面是同一节课各部分的主题候选。请从全局角度合并重复主题，判断课程主线，"
+    "重新划分自然章节，并输出与单段大纲相同的严格 JSON 结构。"
+    "不要简单拼接候选列表，不要按固定时间切片。\n\n"
+)
+
+NOTES_SYSTEM_PROMPT = (
+    "你是一位严谨的大学课程编辑。先依据全局大纲理解课程，再把课堂口语转写成"
+    "可直接复习的结构化讲义。讲义应重组知识，而不是逐句复述转写。"
+)
+
+CHAPTER_NOTES_PROMPT = (
+    "请依据全局课程主线，只整理下面这一章。要求：\n"
+    "1. 合并口语、重复和识别噪声，按概念逻辑重写，不逐句复述；\n"
+    "2. 只使用三级标题组织本章内部结构，不要输出一级或二级标题；\n"
+    "3. 正文不要添加时间戳，章节时间戳由系统统一添加；\n"
+    "4. 保留定义、公式、图像特征、例题、结论和易错点，必要时使用表格；\n"
+    "5. 本章篇幅要足够复习，但避免重复其他章节和空泛套话；\n"
+    "6. 公式使用 Unicode 字符，不输出 LaTeX；只输出本章 Markdown 正文。\n\n"
+)
+
+SELF_TEST_PROMPT = (
+    "请依据课程大纲和关键知识点，出 3-5 道用于课后自测的简答题。"
+    "题目要覆盖不同章节、能检验理解，不要出简单复述题，不要给答案。"
+    "只输出 Markdown 有序列表。\n\n"
+)
+
+
+def merge_dict(base: dict, override: dict) -> dict:
+    result = dict(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = merge_dict(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def load_config() -> dict:
+    config = {}
+    if os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH, "r", encoding="utf-8") as handle:
+            config = json.load(handle)
+    merged = merge_dict(DEFAULT_CONFIG, config)
+    if not os.path.exists(CONFIG_PATH):
+        save_config(merged)
+    return merged
+
+
+def save_config(config: dict) -> dict:
+    merged = merge_dict(DEFAULT_CONFIG, config)
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    with open(CONFIG_PATH, "w", encoding="utf-8") as handle:
+        json.dump(merged, handle, ensure_ascii=False, indent=2)
+    return merged
+
+
+def public_config() -> dict:
+    config = load_config()
+    llm = dict(config["llm"])
+    asr_cloud = dict(config["asr"]["cloud"])
+    vision = dict(config["vision"])
+    vision.pop("base_url", None)
+    vision.pop("model", None)
+    vision.pop("api_key", None)
+    vision["uses_unified_model"] = True
+    llm_key_set = bool(llm.pop("api_key", "").strip())
+    asr_key_set = bool(asr_cloud.pop("api_key", "").strip())
+    return {
+        "llm": llm,
+        "llm_key_set": llm_key_set,
+        "asr": {
+            "engine": config["asr"].get("engine", "local"),
+            "local": config["asr"]["local"],
+            "cloud": asr_cloud,
+            "cloud_key_set": asr_key_set,
+        },
+        "vision": vision,
+    }
+
+
+def update_config(payload: dict) -> dict:
+    config = load_config()
+    llm = payload.get("llm") or {}
+    for key in ("provider", "base_url", "model"):
+        if key in llm:
+            config["llm"][key] = str(llm[key]).strip()
+    if llm.get("api_key"):
+        config["llm"]["api_key"] = str(llm["api_key"]).strip()
+
+    asr = payload.get("asr") or {}
+    if asr.get("engine") in {"local", "cloud"}:
+        config["asr"]["engine"] = asr["engine"]
+    cloud = asr.get("cloud") or {}
+    for key in ("base_url", "model"):
+        if key in cloud:
+            config["asr"]["cloud"][key] = str(cloud[key]).strip()
+    if cloud.get("api_key"):
+        config["asr"]["cloud"]["api_key"] = str(cloud["api_key"]).strip()
+
+    vision = payload.get("vision") or {}
+    if "enabled" in vision:
+        config["vision"]["enabled"] = bool(vision["enabled"])
+    for key in ("sample_interval", "max_frames"):
+        if key in vision:
+            config["vision"][key] = int(vision[key])
+
+    return save_config(config)
+
+
+def ffmpeg_exe() -> str:
+    import imageio_ffmpeg
+
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def fmt_ts(seconds: float) -> str:
+    total = max(0, int(float(seconds or 0)))
+    minutes, sec = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{sec:02d}"
+    return f"{minutes:02d}:{sec:02d}"
+
+
+def sanitize_name(name: str) -> str:
+    value = re.sub(r'[\\/:*?"<>|\r\n\t]', "_", name or "").strip(" ._")
+    return value[:80] or "lecture"
+
+
+def is_url(value: str) -> bool:
+    return value.startswith("http://") or value.startswith("https://")
+
+
+def is_local_endpoint(value: str) -> bool:
+    base = str(value or "").strip().lower()
+    return (
+        base.startswith("http://127.0.0.1")
+        or base.startswith("http://localhost")
+        or base.startswith("http://[::1]")
+    )
+
+
+def has_model_config(config: dict) -> bool:
+    return bool(str(config.get("api_key") or "").strip()) or is_local_endpoint(
+        config.get("base_url", "")
+    )
+
+
+def llm_request_config(overrides: dict | None = None) -> dict:
+    """Build a temporary LLM config without persisting credentials."""
+    saved = load_config()["llm"]
+    config = dict(saved)
+    overrides = overrides or {}
+    for key in ("provider", "base_url", "model"):
+        if key in overrides:
+            config[key] = str(overrides[key] or "").strip()
+
+    typed_key = str(overrides.get("api_key") or "").strip()
+    if typed_key:
+        config["api_key"] = typed_key
+    elif str(config.get("base_url") or "").rstrip("/") != str(
+        saved.get("base_url") or ""
+    ).rstrip("/"):
+        # Never reuse a saved key against a different endpoint.
+        config["api_key"] = ""
+    return config
+
+
+def unified_vision_config(config: dict | None = None) -> dict:
+    config = config or load_config()
+    vision = dict(config.get("vision") or {})
+    llm = config.get("llm") or {}
+    vision["base_url"] = llm.get("base_url", "")
+    vision["model"] = llm.get("model", "")
+    vision["api_key"] = llm.get("api_key", "")
+    return vision
+
+
+def _decode(data: bytes) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("gbk", "replace")
+
+
+def probe_duration(video_path: str) -> float:
+    result = subprocess.run(
+        [ffmpeg_exe(), "-hide_banner", "-i", video_path],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    text = _decode(result.stderr)
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+    if not match:
+        return 0.0
+    hours, minutes, seconds = match.groups()
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def acquire_source(source: str, workdir: str, log: Callable[[str], None]) -> str:
+    if not is_url(source):
+        if not os.path.isfile(source):
+            raise FileNotFoundError(f"视频文件不存在：{source}")
+        return os.path.abspath(source)
+
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise RuntimeError("缺少 yt-dlp，无法下载视频链接") from exc
+
+    log("正在下载远程视频...")
+    output_template = os.path.join(workdir, "source.%(ext)s")
+    options = {
+        "outtmpl": output_template,
+        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "merge_output_format": "mp4",
+        "ffmpeg_location": ffmpeg_exe(),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+    }
+    with yt_dlp.YoutubeDL(options) as downloader:
+        downloader.download([source])
+    candidates = sorted(glob.glob(os.path.join(workdir, "source.*")))
+    if not candidates:
+        raise RuntimeError("视频下载完成，但没有找到输出文件")
+    return candidates[0]
+
+
+def _preview_headers(info: dict, selected: dict) -> dict:
+    allowed = {
+        "accept",
+        "accept-language",
+        "cookie",
+        "origin",
+        "referer",
+        "user-agent",
+    }
+    headers = {}
+    for source in (info.get("http_headers"), selected.get("http_headers")):
+        if not isinstance(source, dict):
+            continue
+        for key, value in source.items():
+            if str(key).lower() in allowed and value:
+                headers[str(key)] = str(value)
+    return headers
+
+
+def resolve_preview_streams(source: str, log: Callable[[str], None]) -> dict | None:
+    """Resolve a browser-friendly preview without waiting for the full download."""
+    if not is_url(source):
+        return None
+    try:
+        import yt_dlp
+    except ImportError:
+        return None
+
+    log("正在解析边下载边看的预览流")
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "ffmpeg_location": ffmpeg_exe(),
+    }
+    with yt_dlp.YoutubeDL(options) as downloader:
+        info = downloader.extract_info(source, download=False)
+
+    formats = [
+        item
+        for item in (info.get("formats") or [])
+        if item.get("url") and str(item.get("protocol") or "").startswith("http")
+    ]
+    combined = [
+        item
+        for item in formats
+        if item.get("vcodec") not in (None, "none")
+        and item.get("acodec") not in (None, "none")
+    ]
+    if combined:
+        selected = max(combined, key=lambda item: float(item.get("tbr") or 0))
+        return {
+            "video_url": selected["url"],
+            "audio_url": "",
+            "headers": _preview_headers(info, selected),
+        }
+
+    videos = [
+        item
+        for item in formats
+        if item.get("vcodec") not in (None, "none") and item.get("acodec") == "none"
+    ]
+    audios = [
+        item
+        for item in formats
+        if item.get("acodec") not in (None, "none") and item.get("vcodec") == "none"
+    ]
+    if not videos or not audios:
+        return None
+
+    def video_score(item: dict) -> tuple[int, int, float]:
+        codec = str(item.get("vcodec") or "")
+        height = int(item.get("height") or 0)
+        codec_rank = 2 if codec.startswith("avc1") else 1 if codec.startswith("hev1") else 0
+        height_rank = height if 0 < height <= 720 else 0
+        return (codec_rank, height_rank, float(item.get("tbr") or 0))
+
+    video = max(videos, key=video_score)
+    audio = max(audios, key=lambda item: float(item.get("tbr") or 0))
+    return {
+        "video_url": video["url"],
+        "audio_url": audio["url"],
+        "headers": _preview_headers(info, video),
+        "audio_headers": _preview_headers(info, audio),
+    }
+
+
+def split_audio(
+    video_path: str,
+    workdir: str,
+    chunk_seconds: int,
+    log: Callable[[str], None],
+) -> list[str]:
+    pattern = os.path.join(workdir, "chunk_*.mp3")
+    for old_path in glob.glob(pattern):
+        os.remove(old_path)
+
+    template = os.path.join(workdir, "chunk_%03d.mp3")
+    command = [
+        ffmpeg_exe(),
+        "-y",
+        "-i",
+        video_path,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-b:a",
+        "48k",
+        "-f",
+        "segment",
+        "-segment_time",
+        str(chunk_seconds),
+        "-reset_timestamps",
+        "1",
+        template,
+    ]
+    log("正在提取音频...")
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode != 0:
+        raise RuntimeError("音频提取失败：" + _decode(result.stderr)[-1200:])
+    chunks = sorted(glob.glob(pattern))
+    if not chunks:
+        raise RuntimeError("没有检测到可用音轨")
+    return chunks
+
+
+def transcribe_local(
+    chunks: list[str],
+    local_config: dict,
+    chunk_seconds: int,
+    log: Callable[[str], None],
+    on_partial: Callable[[list[dict], int, int], None] | None = None,
+) -> list[dict]:
+    if not os.path.isfile(LOCAL_PYTHON):
+        raise RuntimeError("本地 Whisper 运行时不存在")
+    output_path = os.path.join(ROOT, "_local_transcript.json")
+    if os.path.exists(output_path):
+        os.remove(output_path)
+
+    command = [
+        LOCAL_PYTHON,
+        TRANSCRIBE_SCRIPT,
+        "--chunks",
+        *chunks,
+        "--model",
+        local_config.get("model", "small"),
+        "--language",
+        local_config.get("language", "zh"),
+        "--chunk-seconds",
+        str(chunk_seconds),
+        "--device",
+        str(local_config.get("device", "auto")),
+        "--beam-size",
+        str(int(local_config.get("beam_size", 3))),
+        "--out",
+        output_path,
+    ]
+    log("本地 Whisper 正在转写...")
+    process = subprocess.Popen(
+        command,
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert process.stdout is not None
+    for raw_line in iter(process.stdout.readline, b""):
+        line = _decode(raw_line).strip()
+        if line:
+            if line.startswith("PARTIAL ") and on_partial:
+                try:
+                    with open(output_path, "r", encoding="utf-8") as handle:
+                        partial = json.load(handle)
+                    _, progress_text = line.split(" ", 1)
+                    completed, total = progress_text.split("/", 1)
+                    on_partial(partial, int(completed), int(total))
+                except (OSError, ValueError, json.JSONDecodeError) as exc:
+                    log(f"读取增量转写失败：{exc}")
+            else:
+                log(line)
+    process.wait()
+    if process.returncode != 0 or not os.path.exists(output_path):
+        raise RuntimeError("本地语音转写失败")
+
+    with open(output_path, "r", encoding="utf-8") as handle:
+        segments = json.load(handle)
+    os.remove(output_path)
+    return segments
+
+
+def chat_completion_url(base_url: str) -> str:
+    base = (base_url or "").strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    if base.endswith("/v1"):
+        return base + "/chat/completions"
+    return base + "/v1/chat/completions"
+
+
+def models_url(base_url: str) -> str:
+    base = (base_url or "").strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")]
+    if base.endswith("/models"):
+        return base
+    if base.endswith("/v1"):
+        return base + "/models"
+    return base + "/v1/models"
+
+
+def list_models(config: dict) -> list[str]:
+    """Return model IDs exposed by an OpenAI-compatible models endpoint."""
+    import requests
+
+    base_url = str(config.get("base_url") or "").strip()
+    if not base_url:
+        raise ValueError("请先填写 Base URL")
+
+    headers = {}
+    api_key = str(config.get("api_key") or "").strip()
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+
+    response = requests.get(models_url(base_url), headers=headers, timeout=30)
+    response.raise_for_status()
+    data = response.json()
+    items = data.get("data") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        items = data.get("models") if isinstance(data, dict) else []
+
+    models = set()
+    for item in items or []:
+        if isinstance(item, str):
+            name = item
+        elif isinstance(item, dict):
+            name = item.get("id") or item.get("name") or item.get("model")
+        else:
+            name = ""
+        name = str(name or "").strip()
+        if name:
+            models.add(name)
+    if not models:
+        raise RuntimeError("模型服务返回成功，但没有可用模型")
+    return sorted(models, key=str.casefold)
+
+
+def transcribe_cloud(
+    chunks: list[str],
+    cloud_config: dict,
+    chunk_seconds: int,
+    log: Callable[[str], None],
+    on_partial: Callable[[list[dict], int, int], None] | None = None,
+) -> list[dict]:
+    import requests
+
+    if not cloud_config.get("api_key"):
+        raise RuntimeError("云端转写尚未配置 API Key")
+    endpoint = cloud_config["base_url"].rstrip("/") + "/audio/transcriptions"
+    headers = {"Authorization": "Bearer " + cloud_config["api_key"]}
+    segments = []
+    for index, chunk in enumerate(chunks):
+        log(f"云端转写 {index + 1}/{len(chunks)}")
+        with open(chunk, "rb") as handle:
+            response = requests.post(
+                endpoint,
+                headers=headers,
+                data={
+                    "model": cloud_config.get("model", "FunAudioLLM/SenseVoiceSmall"),
+                    "response_format": "json",
+                },
+                files={"file": (os.path.basename(chunk), handle, "audio/mpeg")},
+                timeout=600,
+            )
+        response.raise_for_status()
+        text = str(response.json().get("text") or "").strip()
+        start = index * chunk_seconds
+        segments.append(
+            {
+                "start": start,
+                "end": start + chunk_seconds,
+                "text": text,
+                "chunk": index,
+            }
+        )
+        if on_partial:
+            on_partial(list(segments), index + 1, len(chunks))
+    return segments
+
+
+def compact_segments(segments: Iterable[dict], target_seconds: int = 45) -> list[dict]:
+    result: list[dict] = []
+    current: dict | None = None
+    for segment in segments:
+        text = str(segment.get("text") or "").strip()
+        if not text:
+            continue
+        start = float(segment.get("start") or 0)
+        end = float(segment.get("end") or start)
+        if current is None:
+            current = {"start": start, "end": end, "text": text}
+            continue
+        next_duration = end - current["start"]
+        next_length = len(current["text"]) + len(text)
+        if next_duration <= target_seconds and next_length <= 160:
+            current["end"] = end
+            current["text"] += text
+        else:
+            result.append(current)
+            current = {"start": start, "end": end, "text": text}
+    if current is not None:
+        result.append(current)
+    return result
+
+
+def write_transcript(workdir: str, title: str, segments: list[dict]) -> list[dict]:
+    compacted = compact_segments(segments)
+    markdown_lines = [f"# 课程转写：{title}", ""]
+    transcript_data = []
+    for segment in compacted:
+        timestamp = fmt_ts(segment["start"])
+        markdown_lines.extend(
+            [f"## [{timestamp}]", "", segment["text"], ""]
+        )
+        transcript_data.append(
+            {
+                "offset": segment["start"],
+                "end": segment["end"],
+                "timestamp": timestamp,
+                "text": segment["text"],
+            }
+        )
+    with open(os.path.join(workdir, "transcript.md"), "w", encoding="utf-8") as handle:
+        handle.write("\n".join(markdown_lines))
+    with open(
+        os.path.join(workdir, "transcript_segments.json"), "w", encoding="utf-8"
+    ) as handle:
+        json.dump(transcript_data, handle, ensure_ascii=False, indent=2)
+    return transcript_data
+
+
+def write_live_handout(
+    workdir: str,
+    title: str,
+    duration: float,
+    transcript: list[dict],
+) -> str:
+    lines = [
+        f"# {title}",
+        "",
+        "> AI 正在处理课程内容。完成语音转写后会先梳理课程主线，再生成章节时间轴和精炼讲义。",
+        "",
+        "## 处理进度",
+        "",
+        f"- 视频时长：{fmt_ts(duration)}",
+        f"- 已完成语音转写：{len(transcript)} 个片段",
+        "- 下一步：梳理课程主线并生成章节时间轴",
+        "",
+    ]
+    path = os.path.join(workdir, "handout.md")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines).strip() + "\n")
+    return path
+
+
+def write_semantic_timeline(workdir: str, outline: dict) -> list[dict]:
+    chapters = list(outline.get("chapters") or [])
+    payload = {
+        "version": 2,
+        "mode": "chapters",
+        "course_title": outline.get("course_title", ""),
+        "course_topic": outline.get("course_topic", ""),
+        "overview": outline.get("overview", ""),
+        "learning_goals": outline.get("learning_goals", []),
+        "chapters": chapters,
+    }
+    with open(os.path.join(workdir, "timeline.json"), "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+    return chapters
+
+
+def write_outline_handout(workdir: str, outline: dict) -> str:
+    lines = [
+        f"# {outline.get('course_title') or '课程讲义'}",
+        "",
+        f"> {outline.get('overview') or outline.get('course_topic') or ''}",
+        "",
+        "## 课程脉络",
+        "",
+    ]
+    for chapter in outline.get("chapters") or []:
+        lines.extend(
+            [
+                f"### [{chapter.get('timestamp')}] {chapter.get('title')}",
+                "",
+                str(chapter.get("summary") or "").strip(),
+                "",
+            ]
+        )
+        key_points = chapter.get("key_points") or []
+        if key_points:
+            lines.extend(f"- {point}" for point in key_points)
+            lines.append("")
+    goals = outline.get("learning_goals") or []
+    if goals:
+        lines.extend(["## 学习目标", ""])
+        lines.extend(f"- {goal}" for goal in goals)
+        lines.append("")
+    lines.extend(
+        [
+            "## 详细笔记",
+            "",
+            "> 课程结构已整理，正在结合关键画面补充详细内容。",
+            "",
+        ]
+    )
+    path = os.path.join(workdir, "handout.md")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines).strip() + "\n")
+    return path
+
+
+def llm_chat(
+    config: dict,
+    messages: list[dict],
+    max_tokens: int = 8000,
+    timeout: int = 600,
+) -> str:
+    import requests
+
+    api_key = str(config.get("api_key") or "").strip()
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    response = requests.post(
+        chat_completion_url(config.get("base_url", "")),
+        headers=headers,
+        json={
+            "model": config.get("model", "deepseek-chat"),
+            "messages": messages,
+            "temperature": 0.25,
+            "max_tokens": max_tokens,
+        },
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    data = response.json()
+    return str(data["choices"][0]["message"]["content"]).strip()
+
+
+def _context_parts(
+    transcript: list[dict], frames: list[dict], max_chars: int = 14000
+) -> list[str]:
+    entries: list[tuple[float, str]] = []
+    for segment in transcript:
+        entries.append(
+            (
+                float(segment.get("offset") or 0),
+                f"[{fmt_ts(segment.get('offset'))}] {segment.get('text', '')}",
+            )
+        )
+    for frame in frames:
+        description = str(frame.get("description") or "").strip()
+        if description:
+            entries.append(
+                (
+                    float(frame.get("time") or 0),
+                    f"[{fmt_ts(frame.get('time'))}] 画面：{description}",
+                )
+            )
+    entries.sort(key=lambda item: item[0])
+
+    parts: list[str] = []
+    buffer: list[str] = []
+    length = 0
+    for _, line in entries:
+        if buffer and length + len(line) > max_chars:
+            parts.append("\n".join(buffer))
+            buffer = []
+            length = 0
+        buffer.append(line)
+        length += len(line) + 1
+    if buffer:
+        parts.append("\n".join(buffer))
+    return parts
+
+
+def _json_object_from_text(text: str) -> dict:
+    raw = str(text or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\s*```$", "", raw)
+    start = raw.find("{")
+    if start < 0:
+        raise ValueError("模型没有返回 JSON 对象")
+    value, _ = json.JSONDecoder().raw_decode(raw[start:])
+    if not isinstance(value, dict):
+        raise ValueError("模型返回的 JSON 不是对象")
+    return value
+
+
+def _seconds_value(value) -> float | None:
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        return float(text)
+    match = re.fullmatch(r"(?:(\d+):)?(\d{1,2}):(\d{2})(?:\.\d+)?", text)
+    if not match:
+        return None
+    hours, minutes, seconds = match.groups()
+    return int(hours or 0) * 3600 + int(minutes) * 60 + int(seconds)
+
+
+def _string_list(value, limit: int = 8) -> list[str]:
+    if isinstance(value, list):
+        items = value
+    else:
+        items = re.split(r"[\n;；]+", str(value or ""))
+    result = []
+    for item in items:
+        text = str(item or "").strip(" -•\t")
+        if text:
+            result.append(text[:180])
+    return result[:limit]
+
+
+def _chapter_limit(duration: float) -> int:
+    if duration <= 600:
+        return 5
+    if duration <= 1800:
+        return 7
+    if duration <= 3600:
+        return 9
+    return 10
+
+
+def _merge_chapters(first: dict, second: dict) -> dict:
+    summaries = [
+        str(first.get("summary") or "").strip(),
+        str(second.get("summary") or "").strip(),
+    ]
+    summary = "；".join(dict.fromkeys(item for item in summaries if item))
+    points = []
+    for chapter in (first, second):
+        for point in chapter.get("key_points") or []:
+            if point not in points:
+                points.append(point)
+    return {
+        "start": float(first.get("start") or 0),
+        "title": str(first.get("title") or second.get("title") or "课程内容"),
+        "summary": summary[:260],
+        "key_points": points[:6],
+    }
+
+
+def _normalize_outline(
+    raw: dict,
+    title: str,
+    duration: float,
+    transcript: list[dict],
+) -> dict:
+    items = raw.get("chapters") or raw.get("sections") or raw.get("topics") or []
+    chapters = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        start_value = next(
+            (
+                item.get(key)
+                for key in ("start_seconds", "start", "start_time", "timestamp")
+                if item.get(key) not in (None, "")
+            ),
+            None,
+        )
+        start = _seconds_value(start_value)
+        if start is None:
+            continue
+        chapter_title = str(
+            item.get("title") or item.get("name") or item.get("heading") or ""
+        ).strip()
+        if not chapter_title:
+            continue
+        chapters.append(
+            {
+                "start": max(0.0, start),
+                "title": chapter_title[:60],
+                "summary": str(
+                    item.get("summary") or item.get("description") or ""
+                ).strip()[:260],
+                "key_points": _string_list(item.get("key_points"), limit=6),
+            }
+        )
+    if not chapters:
+        raise ValueError("大纲中没有可用章节")
+
+    chapters.sort(key=lambda item: item["start"])
+    chapters[0]["start"] = 0.0
+    deduplicated = []
+    for chapter in chapters:
+        if deduplicated and chapter["start"] <= deduplicated[-1]["start"] + 15:
+            deduplicated[-1] = _merge_chapters(deduplicated[-1], chapter)
+        else:
+            deduplicated.append(chapter)
+    chapters = deduplicated
+
+    limit = _chapter_limit(duration)
+    while len(chapters) > limit:
+        index = min(
+            range(len(chapters)),
+            key=lambda item: (
+                (chapters[item + 1]["start"] if item + 1 < len(chapters) else duration)
+                - chapters[item]["start"]
+            ),
+        )
+        if index == 0:
+            chapters[0] = _merge_chapters(chapters[0], chapters[1])
+            del chapters[1]
+        else:
+            chapters[index - 1] = _merge_chapters(
+                chapters[index - 1], chapters[index]
+            )
+            del chapters[index]
+
+    if duration and len(chapters) > 1:
+        last_start = chapters[-1]["start"]
+        if duration - last_start < 60:
+            chapters[-2] = _merge_chapters(chapters[-2], chapters[-1])
+            chapters.pop()
+
+    final_chapters = []
+    for index, chapter in enumerate(chapters):
+        start = chapter["start"]
+        end = (
+            chapters[index + 1]["start"]
+            if index + 1 < len(chapters)
+            else duration or start
+        )
+        final_chapters.append(
+            {
+                "offset": round(start, 2),
+                "end": round(max(start, end), 2),
+                "timestamp": fmt_ts(start),
+                "title": chapter["title"],
+                "summary": chapter["summary"],
+                "key_points": chapter["key_points"],
+            }
+        )
+
+    return {
+        "course_title": str(
+            raw.get("course_title") or raw.get("title") or title
+        ).strip(),
+        "course_topic": str(
+            raw.get("course_topic") or raw.get("topic") or ""
+        ).strip(),
+        "overview": str(
+            raw.get("overview") or raw.get("summary") or raw.get("one_sentence") or ""
+        ).strip(),
+        "learning_goals": _string_list(raw.get("learning_goals"), limit=6),
+        "chapters": final_chapters,
+    }
+
+
+def fallback_outline(
+    title: str, duration: float, transcript: list[dict]
+) -> dict:
+    limit = min(_chapter_limit(duration), 6)
+    span = max(180.0, (duration or 1800.0) / max(1, limit))
+    chapters = []
+    for index in range(limit):
+        start = index * span
+        if duration and start >= duration:
+            break
+        bucket = [
+            segment
+            for segment in transcript
+            if start <= float(segment.get("offset") or 0) < start + span
+        ]
+        text = " ".join(str(item.get("text") or "").strip() for item in bucket)
+        excerpt = re.sub(r"\s+", " ", text).strip()
+        chapter_title = (
+            re.split(r"[，。！？；,:;]", excerpt)[0][:26]
+            if excerpt
+            else f"课程内容 {index + 1}"
+        )
+        chapters.append(
+            {
+                "offset": round(start, 2),
+                "end": round(min(duration or start + span, start + span), 2),
+                "timestamp": fmt_ts(start),
+                "title": chapter_title or f"课程内容 {index + 1}",
+                "summary": excerpt[:180],
+                "key_points": [],
+            }
+        )
+    if not chapters:
+        chapters = [
+            {
+                "offset": 0,
+                "end": duration,
+                "timestamp": "00:00",
+                "title": "课程内容",
+                "summary": "当前没有足够的转写内容用于章节分析。",
+                "key_points": [],
+            }
+        ]
+    return {
+        "course_title": title,
+        "course_topic": "",
+        "overview": "当前使用本地规则生成课程结构，配置模型后可获得更准确的主题划分。",
+        "learning_goals": [],
+        "chapters": chapters,
+    }
+
+
+def _outline_json_completion(
+    config: dict,
+    system_prompt: str,
+    user_prompt: str,
+    log: Callable[[str], None],
+) -> dict:
+    last_error = None
+    for attempt in range(2):
+        prompt = user_prompt
+        if attempt:
+            prompt += (
+                "\n\n上一次输出不是完整 JSON。请重新输出严格、紧凑、完整的 JSON，"
+                "overview 不超过 100 字，每章 summary 不超过 60 字，"
+                "key_points 最多 2 条，不要输出代码块或解释。"
+            )
+        try:
+            response = llm_chat(
+                config,
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=7000,
+            )
+            return _json_object_from_text(response)
+        except Exception as exc:
+            last_error = exc
+            if attempt == 0:
+                log("大纲格式不完整，正在重新生成")
+    raise RuntimeError(f"课程大纲生成失败：{last_error}")
+
+
+def build_course_outline(
+    title: str,
+    duration: float,
+    transcript: list[dict],
+    frames: list[dict],
+    config: dict,
+    log: Callable[[str], None],
+) -> dict:
+    if not has_model_config(config):
+        log("未配置模型，使用本地规则整理课程结构")
+        return fallback_outline(title, duration, transcript)
+
+    parts = _context_parts(transcript, frames, max_chars=14000)
+    if not parts:
+        return fallback_outline(title, duration, transcript)
+    limit = _chapter_limit(duration)
+    target_min = 3 if limit <= 5 else 4
+    request_head = (
+        f"课程标题：{title}\n"
+        f"视频时长：{fmt_ts(duration)}\n"
+        f"目标章节数：{target_min}-{limit}，绝对不要超过 {limit}。\n\n"
+    )
+    try:
+        if len(parts) == 1:
+            log("AI 正在理解课程主线并划分章节")
+            raw = _outline_json_completion(
+                config,
+                OUTLINE_SYSTEM_PROMPT,
+                request_head + OUTLINE_SINGLE_PROMPT + parts[0],
+                log,
+            )
+        else:
+            topic_candidates = []
+            for index, part in enumerate(parts):
+                log(f"分析课程结构 {index + 1}/{len(parts)}")
+                candidate = _outline_json_completion(
+                    config,
+                    OUTLINE_SYSTEM_PROMPT,
+                    request_head + OUTLINE_MAP_PROMPT + part,
+                    log,
+                )
+                topic_candidates.append(json.dumps(candidate, ensure_ascii=False))
+            log("合并课程章节")
+            raw = _outline_json_completion(
+                config,
+                OUTLINE_SYSTEM_PROMPT,
+                request_head
+                + OUTLINE_REDUCE_PROMPT
+                + "\n\n---\n\n".join(topic_candidates),
+                log,
+            )
+        outline = _normalize_outline(raw, title, duration, transcript)
+        log(
+            "课程主线已整理："
+            + (outline.get("course_topic") or outline.get("course_title") or title)
+        )
+        return outline
+    except Exception as exc:
+        log(f"课程结构分析失败，改用本地规则：{exc}")
+        return fallback_outline(title, duration, transcript)
+
+
+def fallback_notes(
+    title: str,
+    duration: float,
+    transcript: list[dict],
+    frames: list[dict],
+    outline: dict,
+) -> str:
+    lines = [
+        f"# {outline.get('course_title') or title}",
+        "",
+        f"> {outline.get('overview') or outline.get('course_topic') or '课程内容整理'}",
+        "",
+        "## 课程脉络",
+        "",
+    ]
+    for chapter in outline.get("chapters") or []:
+        lines.extend(
+            [
+                f"## [{chapter.get('timestamp')}] {chapter.get('title')}",
+                "",
+                str(chapter.get("summary") or "本章节暂无可用摘要。").strip(),
+                "",
+            ]
+        )
+        for point in chapter.get("key_points") or []:
+            lines.append(f"- {point}")
+        if chapter.get("key_points"):
+            lines.append("")
+    if frames:
+        lines.extend(["## 关键画面", ""])
+        for frame in frames[:8]:
+            description = str(frame.get("description") or "").strip()
+            if description:
+                lines.append(f"- [{fmt_ts(frame.get('time'))}] {description}")
+        lines.append("")
+    lines.extend(
+        [
+            "## 说明",
+            "",
+            (
+                f"当前为本地结构整理结果，共 {len(transcript)} 个转写片段、"
+                f"{len(frames)} 个画面描述。配置统一模型 API 后可生成更完整的精炼讲义。"
+            ),
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _clean_markdown_response(text: str, title: str) -> str:
+    markdown = str(text or "").strip()
+    markdown = re.sub(r"^```(?:markdown|md)?\s*", "", markdown, flags=re.IGNORECASE)
+    markdown = re.sub(r"\s*```$", "", markdown)
+    if not re.match(r"^#\s+\S", markdown):
+        markdown = f"# {title}\n\n{markdown}"
+    return markdown.strip()
+
+
+def _limit_note_timestamps(markdown: str, max_keep: int) -> str:
+    pattern = re.compile(r"\[(?:\d{1,2}:)?\d{1,2}:\d{2}(?:-\d{1,2}:\d{2})?\]")
+    matches = list(pattern.finditer(markdown))
+    if len(matches) <= max_keep:
+        return markdown
+
+    keep = set()
+    for index, match in enumerate(matches):
+        line_start = markdown.rfind("\n", 0, match.start()) + 1
+        line = markdown[line_start : match.start()].lstrip()
+        if line.startswith("## ") and len(keep) < max_keep:
+            keep.add(index)
+    for index in range(len(matches)):
+        if len(keep) >= max_keep:
+            break
+        keep.add(index)
+
+    pieces = []
+    cursor = 0
+    for index, match in enumerate(matches):
+        pieces.append(markdown[cursor : match.start()])
+        if index in keep:
+            pieces.append(match.group(0))
+        cursor = match.end()
+    pieces.append(markdown[cursor:])
+    return re.sub(r"[ \t]{2,}", " ", "".join(pieces))
+
+
+def _chapter_material(
+    chapter: dict,
+    transcript: list[dict],
+    frames: list[dict],
+) -> str:
+    start = float(chapter.get("offset") or 0)
+    end = float(chapter.get("end") or start)
+    entries = []
+    for segment in transcript:
+        offset = float(segment.get("offset") or 0)
+        if start <= offset < end:
+            entries.append(
+                f"[{fmt_ts(offset)}] {str(segment.get('text') or '').strip()}"
+            )
+    for frame in frames:
+        offset = float(frame.get("time") or 0)
+        description = str(frame.get("description") or "").strip()
+        if description and start <= offset < end:
+            entries.append(f"[{fmt_ts(offset)}] 画面：{description}")
+    return "\n".join(entries)
+
+
+def _clean_chapter_body(text: str) -> str:
+    body = str(text or "").strip()
+    body = re.sub(r"^```(?:markdown|md)?\s*", "", body, flags=re.IGNORECASE)
+    body = re.sub(r"\s*```$", "", body)
+    body = "\n".join(
+        line
+        for line in body.splitlines()
+        if not re.match(r"^#{1,2}\s+", line.strip())
+    )
+    return body.strip()
+
+
+def _normalize_math_markup(text: str) -> str:
+    value = str(text or "")
+    replacements = {
+        r"\operatorname{arccot}": "arccot",
+        r"\arcsin": "arcsin",
+        r"\arccos": "arccos",
+        r"\arctan": "arctan",
+        r"\mathbb{R}": "ℝ",
+        r"\infty": "∞",
+        r"\times": "×",
+        r"\cdot": "·",
+        r"\leq": "≤",
+        r"\geq": "≥",
+        r"\neq": "≠",
+        r"\in": "∈",
+        r"\pi": "π",
+        r"\mu": "μ",
+        r"\theta": "θ",
+        r"\sin": "sin",
+        r"\cos": "cos",
+        r"\tan": "tan",
+        r"\cot": "cot",
+        r"\sec": "sec",
+        r"\csc": "csc",
+        r"\ln": "ln",
+        r"\log": "log",
+        r"\left": "",
+        r"\right": "",
+    }
+    for source, target in replacements.items():
+        value = value.replace(source, target)
+    value = re.sub(
+        r"\\frac\{([^{}]+)\}\{([^{}]+)\}",
+        lambda match: f"{match.group(1)}/{match.group(2)}",
+        value,
+    )
+    value = re.sub(
+        r"\\frac(\d)(\d)",
+        lambda match: f"{match.group(1)}/{match.group(2)}",
+        value,
+    )
+    value = value.replace(r"\(", "").replace(r"\)", "")
+    value = value.replace(r"\[", "").replace(r"\]", "")
+    return value.replace("$", "")
+
+
+def _chapter_body_incomplete(body: str) -> bool:
+    compact = body.strip()
+    if len(compact) < 120:
+        return True
+    return compact[-1] not in "。！？；：.!?|）)"
+
+
+def _fallback_chapter_body(chapter: dict) -> str:
+    lines = [str(chapter.get("summary") or "本章节暂无可用摘要。").strip(), ""]
+    points = chapter.get("key_points") or []
+    if points:
+        lines.extend(["### 关键点", ""])
+        lines.extend(f"- {point}" for point in points)
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+def _generate_chapter_part(
+    chapter: dict,
+    material: str,
+    outline: dict,
+    config: dict,
+) -> str:
+    context = (
+        f"课程标题：{outline.get('course_title') or ''}\n"
+        f"课程主线：{outline.get('course_topic') or outline.get('overview') or ''}\n"
+        f"本章标题：{chapter.get('title') or ''}\n"
+        f"本章摘要：{chapter.get('summary') or ''}\n"
+        f"本段范围：{fmt_ts(chapter.get('offset'))} - {fmt_ts(chapter.get('end'))}\n"
+        f"本章关键点：{json.dumps(chapter.get('key_points') or [], ensure_ascii=False)}\n\n"
+        "本段课堂材料：\n"
+        + material
+    )
+    last_body = ""
+    for attempt in range(2):
+        retry_note = ""
+        if attempt:
+            retry_note = (
+                "\n\n上一版输出被截断或过短。请更紧凑地重写本段，"
+                "优先保留定义、公式、例题和易错点，确保结尾完整。"
+            )
+        response = llm_chat(
+            config,
+            [
+                {"role": "system", "content": NOTES_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": CHAPTER_NOTES_PROMPT + retry_note + context,
+                },
+            ],
+            max_tokens=6000 if attempt else 4500,
+        )
+        body = _clean_chapter_body(response)
+        last_body = body
+        if not _chapter_body_incomplete(body):
+            return body
+    raise RuntimeError(f"章节内容不完整，末尾为：{last_body[-40:]}")
+
+
+def _generate_chapter_body(
+    chapter: dict,
+    transcript: list[dict],
+    frames: list[dict],
+    outline: dict,
+    config: dict,
+) -> str:
+    material = _chapter_material(chapter, transcript, frames)
+    if not material:
+        return _fallback_chapter_body(chapter)
+
+    start = float(chapter.get("offset") or 0)
+    end = float(chapter.get("end") or start)
+    duration = end - start
+    if duration <= 480:
+        return _generate_chapter_part(chapter, material, outline, config)
+
+    part_seconds = 360.0
+    part_bodies = []
+    part_start = start
+    while part_start < end:
+        part_end = min(end, part_start + part_seconds)
+        part_chapter = dict(chapter)
+        part_chapter["offset"] = part_start
+        part_chapter["end"] = part_end
+        part_material = _chapter_material(part_chapter, transcript, frames)
+        if part_material:
+            try:
+                part_bodies.append(
+                    _generate_chapter_part(
+                        part_chapter,
+                        part_material,
+                        outline,
+                        config,
+                    )
+                )
+            except Exception:
+                part_bodies.append(_fallback_chapter_body(part_chapter))
+        part_start = part_end
+    return "\n\n".join(body for body in part_bodies if body).strip()
+
+
+def _fallback_self_tests(outline: dict) -> str:
+    questions = []
+    for chapter in (outline.get("chapters") or [])[:5]:
+        questions.append(
+            f"{len(questions) + 1}. 请用自己的话说明「{chapter.get('title')}」"
+            "的核心内容，并举一个应用或例子。"
+        )
+    return "\n".join(questions) or "1. 请概括本课的知识主线，并说明各部分之间的联系。"
+
+
+def _generate_self_tests(
+    outline: dict,
+    config: dict,
+    log: Callable[[str], None],
+) -> str:
+    compact_outline = {
+        "course_title": outline.get("course_title", ""),
+        "course_topic": outline.get("course_topic", ""),
+        "learning_goals": outline.get("learning_goals", []),
+        "chapters": [
+            {
+                "title": chapter.get("title", ""),
+                "summary": chapter.get("summary", ""),
+                "key_points": chapter.get("key_points", []),
+            }
+            for chapter in outline.get("chapters") or []
+        ],
+    }
+    last_error = None
+    for attempt in range(2):
+        try:
+            retry_note = ""
+            if attempt:
+                retry_note = "\n\n请严格使用“1. 2. 3.”编号，不要输出其他内容。"
+            response = llm_chat(
+                config,
+                [
+                    {"role": "system", "content": NOTES_SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": SELF_TEST_PROMPT
+                        + retry_note
+                        + json.dumps(compact_outline, ensure_ascii=False, indent=2),
+                    },
+                ],
+                max_tokens=1400,
+            )
+            tests = _clean_chapter_body(response)
+            tests = re.sub(r"(?m)^\s*(\d+)[．)、]\s*", r"\1. ", tests)
+            numbered = re.findall(r"(?m)^\s*\d+[.．、)]\s+", tests)
+            if len(tests) >= 80 and len(numbered) >= 3:
+                return tests
+            raise RuntimeError("自测题格式无效")
+        except Exception as exc:
+            last_error = exc
+    log(f"自测题生成失败，使用基础题：{last_error}")
+    return _fallback_self_tests(outline)
+
+
+def _assemble_semantic_notes(
+    title: str,
+    outline: dict,
+    chapter_bodies: list[str],
+    self_tests: str,
+) -> str:
+    course_title = outline.get("course_title") or title
+    overview = outline.get("overview") or outline.get("course_topic") or ""
+    chapters = outline.get("chapters") or []
+    lines = [f"# {course_title}", ""]
+    if overview:
+        lines.extend([f"> 导读：{overview}", ""])
+
+    goals = outline.get("learning_goals") or []
+    if goals:
+        lines.extend(["## 学习目标", ""])
+        lines.extend(f"- {goal}" for goal in goals)
+        lines.append("")
+
+    lines.extend(["## 课程脉络", ""])
+    for chapter in chapters:
+        lines.append(
+            f"- **{chapter.get('title')}**："
+            f"{chapter.get('summary') or ''}"
+        )
+    lines.append("")
+
+    for index, chapter in enumerate(chapters):
+        lines.extend(
+            [
+                f"## [{chapter.get('timestamp')}] {chapter.get('title')}",
+                "",
+                chapter_bodies[index].strip(),
+                "",
+            ]
+        )
+
+    key_points = []
+    for chapter in chapters:
+        for point in chapter.get("key_points") or []:
+            if point not in key_points:
+                key_points.append(point)
+    if key_points:
+        lines.extend(["## 重点与关键结论", ""])
+        lines.extend(f"- {point}" for point in key_points)
+        lines.append("")
+
+    lines.extend(["## 自测题", "", self_tests.strip(), ""])
+    return "\n".join(lines).strip()
+
+
+def generate_notes(
+    workdir: str,
+    title: str,
+    duration: float,
+    transcript: list[dict],
+    frames: list[dict],
+    outline: dict,
+    config: dict,
+    log: Callable[[str], None],
+) -> str:
+    if not has_model_config(config):
+        log("未配置可用模型，使用课程大纲整理笔记")
+        markdown = fallback_notes(title, duration, transcript, frames, outline)
+    else:
+        chapters = outline.get("chapters") or []
+        if not chapters:
+            markdown = fallback_notes(title, duration, transcript, frames, outline)
+        else:
+            log(f"AI 正在按 {len(chapters)} 个章节生成精炼讲义")
+            chapter_bodies = [""] * len(chapters)
+            workers = min(2, len(chapters))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {
+                    executor.submit(
+                        _generate_chapter_body,
+                        chapter,
+                        transcript,
+                        frames,
+                        outline,
+                        config,
+                    ): index
+                    for index, chapter in enumerate(chapters)
+                }
+                for future in as_completed(futures):
+                    index = futures[future]
+                    chapter = chapters[index]
+                    try:
+                        chapter_bodies[index] = future.result()
+                    except Exception as exc:
+                        log(
+                            f"章节「{chapter.get('title')}」生成失败，使用大纲内容：{exc}"
+                        )
+                        chapter_bodies[index] = _fallback_chapter_body(chapter)
+                    log(f"已完成章节 {index + 1}/{len(chapters)}")
+            self_tests = _generate_self_tests(outline, config, log)
+            markdown = _assemble_semantic_notes(
+                title,
+                outline,
+                chapter_bodies,
+                self_tests,
+            )
+
+    markdown = _clean_markdown_response(markdown, title)
+    markdown = _normalize_math_markup(markdown)
+    max_timestamps = max(3, min(10, len(outline.get("chapters") or []) + 2))
+    markdown = _limit_note_timestamps(markdown, max_timestamps)
+
+    markdown_path = os.path.join(workdir, "handout.md")
+    with open(markdown_path, "w", encoding="utf-8") as handle:
+        handle.write(markdown + "\n")
+    return markdown_path
+
+
+PDF_CSS = """
+@page { size: A4; margin: 18mm 16mm; }
+* { box-sizing: border-box; }
+body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+       font-size: 10.5pt; line-height: 1.75; color: #24292f; margin: 0; }
+h1 { font-size: 20pt; border-bottom: 2.5px solid #0b6b61; padding-bottom: 8px;
+     color: #133b36; margin: 0 0 16px; }
+h2 { font-size: 14.5pt; color: #133b36; border-left: 4px solid #0b6b61;
+     padding-left: 10px; margin: 22px 0 10px; page-break-after: avoid; }
+h3 { font-size: 12pt; color: #0b6b61; margin: 16px 0 8px; page-break-after: avoid; }
+p { margin: 8px 0; text-align: justify; }
+strong { color: #a95022; }
+ul, ol { padding-left: 1.6em; margin: 8px 0; }
+li { margin: 3px 0; }
+blockquote { margin: 10px 0; padding: 8px 14px; background: #edf6f3;
+             border-left: 4px solid #69a99f; color: #344943; }
+code { font-family: Consolas, "Courier New", monospace; background: #f2f3f5;
+       padding: 1px 5px; border-radius: 3px; font-size: 9.5pt; }
+pre { background: #f6f8fa; border: 1px solid #e1e4e8; border-radius: 6px;
+      padding: 10px 14px; overflow-x: auto; page-break-inside: avoid; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; margin: 12px 0;
+        page-break-inside: avoid; }
+th, td { border: 1px solid #c8cdd4; padding: 6px 10px; text-align: left; }
+th { background: #edf5f2; color: #133b36; }
+tr:nth-child(even) td { background: #fafbfc; }
+"""
+
+
+def markdown_to_html(markdown_text: str) -> str:
+    import mistune
+
+    renderer = mistune.create_markdown(escape=False, plugins=["table"])
+    return renderer(markdown_text)
+
+
+def make_pdf(workdir: str, title: str, log: Callable[[str], None]) -> str | None:
+    markdown_path = os.path.join(workdir, "handout.md")
+    if not os.path.exists(markdown_path):
+        return None
+    with open(markdown_path, "r", encoding="utf-8") as handle:
+        markdown_text = handle.read()
+    body = markdown_to_html(markdown_text)
+    html = (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<title>{title}</title><style>{PDF_CSS}</style></head>"
+        f"<body>{body}</body></html>"
+    )
+    html_path = os.path.join(workdir, "handout.html")
+    with open(html_path, "w", encoding="utf-8") as handle:
+        handle.write(html)
+
+    edge_candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ]
+    edge = next((path for path in edge_candidates if os.path.exists(path)), None)
+    if not edge:
+        log("未找到 Edge，PDF 已跳过，讲义 HTML 已生成")
+        return None
+
+    pdf_path = os.path.join(workdir, "handout.pdf")
+    result = subprocess.run(
+        [
+            edge,
+            "--headless",
+            "--disable-gpu",
+            "--no-pdf-header-footer",
+            "--virtual-time-budget=15000",
+            "--print-to-pdf=" + pdf_path,
+            "file:///" + html_path.replace("\\", "/"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=120,
+    )
+    if os.path.exists(pdf_path) and os.path.getsize(pdf_path) > 1000:
+        log("PDF 已生成")
+        return pdf_path
+    log("PDF 生成失败，但 Markdown 与 HTML 已保存")
+    return None
+
+
+def process_video(
+    request: dict,
+    progress: Callable[[int, str], None],
+    log: Callable[[str], None],
+    *,
+    on_workdir: Callable[[str], None] | None = None,
+    on_video_ready: Callable[[str, float], None] | None = None,
+    on_preview_ready: Callable[[dict], None] | None = None,
+) -> dict:
+    config = load_config()
+    source = str(request.get("source") or "").strip()
+    if not source:
+        raise ValueError("没有选择视频")
+
+    title = str(request.get("title") or "").strip()
+    if not title:
+        title = os.path.splitext(os.path.basename(source))[0] if not is_url(source) else "录播课程"
+    title = sanitize_name(title)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    workdir = os.path.join(OUTPUT_DIR, f"{stamp}_{title}")
+    os.makedirs(workdir, exist_ok=True)
+    if on_workdir:
+        on_workdir(workdir)
+
+    progress(3, "准备视频")
+    log(f"输出目录：{workdir}")
+    if is_url(source) and on_preview_ready:
+        try:
+            preview = resolve_preview_streams(source, log)
+            if preview:
+                on_preview_ready(preview)
+                log("边下载边看已就绪，后台继续下载完整视频")
+        except Exception as exc:
+            log(f"预览流解析失败，仍会继续下载完整视频：{exc}")
+    video_path = acquire_source(source, workdir, log)
+    duration = probe_duration(video_path)
+    progress(8, "视频已载入")
+    log(f"视频时长：{fmt_ts(duration)}")
+    if on_video_ready:
+        on_video_ready(video_path, duration)
+
+    chunk_seconds = max(
+        60,
+        int(
+            config.get(
+                "live_chunk_seconds",
+                int(config.get("chunk_minutes", 10)) * 60,
+            )
+        ),
+    )
+    chunks = split_audio(video_path, workdir, chunk_seconds, log)
+    progress(15, "音频已提取")
+
+    def publish_partial(raw_segments: list[dict], completed: int, total: int) -> None:
+        partial = write_transcript(workdir, title, raw_segments)
+        write_live_handout(workdir, title, duration, partial)
+        value = 15 + int(33 * completed / max(1, total))
+        progress(value, f"已生成 {completed}/{total} 个转写片段")
+        log(f"时间轴已更新：{len(partial)} 个片段")
+
+    engine = request.get("engine") or config["asr"].get("engine", "local")
+    if engine == "cloud":
+        raw_segments = transcribe_cloud(
+            chunks,
+            config["asr"]["cloud"],
+            chunk_seconds,
+            log,
+            on_partial=publish_partial,
+        )
+    else:
+        raw_segments = transcribe_local(
+            chunks,
+            config["asr"]["local"],
+            chunk_seconds,
+            log,
+            on_partial=publish_partial,
+        )
+    progress(48, "语音转写完成")
+
+    transcript = write_transcript(workdir, title, raw_segments)
+    log(f"已生成 {len(transcript)} 个转写片段，开始分析课程主线")
+    progress(50, "AI 正在理解课程主线")
+    outline = build_course_outline(
+        title,
+        duration,
+        transcript,
+        [],
+        config["llm"],
+        log,
+    )
+    chapters = write_semantic_timeline(workdir, outline)
+    write_outline_handout(workdir, outline)
+    progress(58, f"课程结构已整理为 {len(chapters)} 个章节")
+    log(f"章节时间轴已生成：{len(chapters)} 个章节")
+
+    frames = []
+    if config["vision"].get("enabled", True):
+        try:
+            from vision import analyze_video_frames
+
+            vision_config = unified_vision_config(config)
+            frames = analyze_video_frames(
+                video_path,
+                workdir,
+                vision_config,
+                duration,
+                progress=lambda ratio, message: progress(
+                    58 + int(ratio * 17), message
+                ),
+                log=log,
+            )
+        except Exception as exc:
+            log(f"画面理解已跳过：{exc}")
+    progress(76, "画面分析完成")
+
+    handout_path = generate_notes(
+        workdir,
+        title,
+        duration,
+        transcript,
+        frames,
+        outline,
+        config["llm"],
+        log,
+    )
+    progress(90, "讲义已生成")
+    pdf_path = make_pdf(workdir, title, log)
+    progress(100, "全部完成")
+
+    metadata = {
+        "title": title,
+        "source": source,
+        "video_path": video_path,
+        "duration": duration,
+        "workdir": workdir,
+        "handout_path": handout_path,
+        "pdf_path": pdf_path,
+        "completed_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    with open(os.path.join(workdir, "job.json"), "w", encoding="utf-8") as handle:
+        json.dump(metadata, handle, ensure_ascii=False, indent=2)
+    return metadata
+
+
+def load_workdir_json(workdir: str | None, filename: str, default):
+    if not workdir:
+        return default
+    path = os.path.join(workdir, filename)
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def timeline_payload(workdir: str | None) -> dict:
+    semantic = load_workdir_json(workdir, "timeline.json", None)
+    if isinstance(semantic, dict):
+        chapters = semantic.get("chapters")
+        if isinstance(chapters, list) and chapters:
+            return {
+                "mode": "chapters",
+                "course_title": semantic.get("course_title", ""),
+                "course_topic": semantic.get("course_topic", ""),
+                "segments": chapters,
+            }
+    return {"mode": "pending", "segments": []}
+
+
+def note_payload(workdir: str | None) -> dict:
+    if not workdir:
+        return {
+            "ready": False,
+            "phase": "empty",
+            "html": "",
+            "markdown": "",
+            "pdf_ready": False,
+        }
+    markdown_path = os.path.join(workdir, "handout.md")
+    if not os.path.exists(markdown_path):
+        return {
+            "ready": False,
+            "phase": "empty",
+            "html": "",
+            "markdown": "",
+            "pdf_ready": False,
+        }
+    with open(markdown_path, "r", encoding="utf-8") as handle:
+        markdown_text = handle.read()
+    semantic = load_workdir_json(workdir, "timeline.json", None)
+    has_timeline = (
+        isinstance(semantic, dict)
+        and isinstance(semantic.get("chapters"), list)
+        and bool(semantic.get("chapters"))
+    )
+    is_live = (
+        "## 最近识别内容" in markdown_text
+        or "AI 正在识别课程内容" in markdown_text
+        or ("## 当前进度" in markdown_text and "已识别内容" in markdown_text)
+    )
+    if is_live:
+        # Older live handouts embedded raw transcript excerpts. Strip them even
+        # when the workdir was created before the live format was simplified.
+        markdown_text = re.split(
+            r"(?m)^##\s+最近识别内容\s*$", markdown_text, maxsplit=1
+        )[0].rstrip()
+        markdown_text = markdown_text.replace("## 当前进度", "## 处理进度")
+        markdown_text = markdown_text.replace(
+            "> AI 正在识别课程内容。转写完成后会先梳理课程主线，再生成章节时间轴和精炼讲义。",
+            "> AI 正在处理课程内容。完成语音转写后会先梳理课程主线，再生成章节时间轴和精炼讲义。",
+        )
+        markdown_text = markdown_text.replace("- 已识别内容：", "- 已完成语音转写：")
+        phase = "processing"
+    elif (
+        os.path.exists(os.path.join(workdir, "job.json"))
+        or "## 自测题" in markdown_text
+        or "## 重点与关键结论" in markdown_text
+    ):
+        phase = "complete"
+    elif has_timeline:
+        phase = "outline"
+    else:
+        phase = "complete"
+    return {
+        "ready": True,
+        "phase": phase,
+        "html": markdown_to_html(markdown_text),
+        "markdown": markdown_text,
+        "pdf_ready": os.path.exists(os.path.join(workdir, "handout.pdf")),
+    }
+
+
+def _relevant_segments(
+    workdir: str | None, timestamp: float | None, question: str
+) -> list[dict]:
+    segments = load_workdir_json(workdir, "transcript_segments.json", [])
+    if not segments:
+        return []
+    if timestamp is not None:
+        nearby = [
+            segment
+            for segment in segments
+            if abs(float(segment.get("offset") or 0) - timestamp) <= 120
+        ]
+        if nearby:
+            return nearby[:8]
+    keywords = [
+        token
+        for token in re.split(r"[\s，。！？、；：,.!?;:]+", question)
+        if len(token) >= 2
+    ]
+    ranked = []
+    for segment in segments:
+        text = str(segment.get("text") or "")
+        score = sum(1 for keyword in keywords if keyword in text)
+        if score:
+            ranked.append((score, segment))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in ranked[:6]] or segments[:4]
+
+
+def answer_question(
+    workdir: str | None,
+    question: str,
+    timestamp: float | None,
+) -> str:
+    question = question.strip()
+    if not question:
+        raise ValueError("问题不能为空")
+    config = load_config()
+    segments = _relevant_segments(workdir, timestamp, question)
+    frames = load_workdir_json(workdir, "frames.json", [])
+    nearby_frames = [
+        frame
+        for frame in frames
+        if timestamp is None
+        or abs(float(frame.get("time") or 0) - timestamp) <= 150
+    ][:4]
+
+    context_lines = []
+    for segment in segments:
+        context_lines.append(
+            f"[{fmt_ts(segment.get('offset'))}] {segment.get('text', '')}"
+        )
+    for frame in nearby_frames:
+        context_lines.append(
+            f"[{fmt_ts(frame.get('time'))}] 画面：{frame.get('description', '')}"
+        )
+    context = "\n".join(context_lines)
+
+    if has_model_config(config["llm"]) and context:
+        try:
+            return llm_chat(
+                config["llm"],
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "你是课程笔记助教。只根据给定课堂转写和画面描述回答，"
+                            "引用相关时间戳；如果材料不足，要明确说明。回答使用中文。"
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"课堂材料：\n{context}\n\n问题：{question}",
+                    },
+                ],
+                max_tokens=1800,
+                timeout=180,
+            )
+        except Exception:
+            pass
+
+    if not context:
+        return "当前课程还没有可用的转写内容，请先生成笔记。"
+    first = segments[0] if segments else None
+    if not segments:
+        frame_text = " ".join(
+            str(frame.get("description") or "").strip()
+            for frame in nearby_frames
+            if str(frame.get("description") or "").strip()
+        )
+        if frame_text:
+            return "根据当前关键画面：" + frame_text[:900]
+        return "当前课程还没有可用的转写内容，请先生成笔记。"
+    prefix = f"根据 {fmt_ts(first.get('offset'))} 附近的转写，" if first else "根据当前转写，"
+    body = " ".join(str(segment.get("text") or "").strip() for segment in segments[:3])
+    return prefix + body[:900]
