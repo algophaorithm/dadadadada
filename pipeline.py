@@ -10,10 +10,12 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Callable, Iterable
+from urllib.parse import parse_qs, urlparse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(ROOT, "output")
@@ -22,6 +24,27 @@ LOCAL_PYTHON = os.path.join(ROOT, "tools", "python311", "python.exe")
 if not os.path.exists(LOCAL_PYTHON):
     LOCAL_PYTHON = sys.executable
 TRANSCRIBE_SCRIPT = os.path.join(ROOT, "transcribe_local.py")
+ASR_LOCK = threading.Lock()
+
+
+class JobCancelled(RuntimeError):
+    """Raised when a replacement upload cancels the current job."""
+
+
+def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelled("任务已取消")
+
+
+def _wait_or_cancel(
+    seconds: float,
+    cancel_event: threading.Event | None,
+) -> None:
+    if cancel_event is not None:
+        if cancel_event.wait(max(0.0, seconds)):
+            raise JobCancelled("任务已取消")
+    elif seconds > 0:
+        time.sleep(seconds)
 
 DEFAULT_CONFIG = {
     "asr": {
@@ -30,6 +53,8 @@ DEFAULT_CONFIG = {
             "base_url": "https://api.siliconflow.cn/v1",
             "api_key": "",
             "model": "FunAudioLLM/SenseVoiceSmall",
+            "request_interval_seconds": 3,
+            "max_retries": 6,
         },
         "local": {
             "model": (
@@ -80,20 +105,22 @@ OUTLINE_SINGLE_PROMPT = (
     "2. 只保留真正有教学意义的主题转换。目标章节数见输入，不要超过上限；\n"
     "3. 相邻内容若只是同一知识点的定义、图像、例题和补充说明，应合并为一章；\n"
     "4. 忽略寒暄、口头禅、重复提醒和无信息过渡；\n"
-    "5. start_seconds 必须来自实际内容起点，第一段通常为 0，章节按时间递增；\n"
+    "5. start_seconds 必须直接取自转写中某条内容的 [mm:ss] 并换算为秒，"
+    "不要把边界改成整分钟；第一段通常为 0，章节按时间递增；\n"
     "6. 标题要具体，例如“指数函数与自然指数 e”，不要用“课程内容”“第一部分”等空泛标题。\n\n"
 )
 
 OUTLINE_MAP_PROMPT = (
     "这是长课程的一部分。请只提取本段中可以作为章节边界的候选主题，输出严格 JSON："
     '{"topics":[{"start_seconds":0,"title":"具体主题","summary":"本主题在讲什么",'
-    '"key_points":["关键点"]}]}。不要按转写切片机械拆分，只保留有教学意义的主题。\n\n'
+    '"key_points":["关键点"]}]}。start_seconds 必须取自本段转写中某条内容的 [mm:ss]，'
+    "不要改成整分钟。不要按转写切片机械拆分，只保留有教学意义的主题。\n\n"
 )
 
 OUTLINE_REDUCE_PROMPT = (
     "下面是同一节课各部分的主题候选。请从全局角度合并重复主题，判断课程主线，"
     "重新划分自然章节，并输出与单段大纲相同的严格 JSON 结构。"
-    "不要简单拼接候选列表，不要按固定时间切片。\n\n"
+    "保留候选中的具体秒数，不要简单拼接候选列表，不要按固定时间切片。\n\n"
 )
 
 NOTES_SYSTEM_PROMPT = (
@@ -201,13 +228,16 @@ def update_config(payload: dict) -> dict:
 
 
 def ffmpeg_exe() -> str:
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
     import imageio_ffmpeg
 
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
 def fmt_ts(seconds: float) -> str:
-    total = max(0, int(float(seconds or 0)))
+    total = max(0, int(float(seconds or 0) + 0.5))
     minutes, sec = divmod(total, 60)
     hours, minutes = divmod(minutes, 60)
     if hours:
@@ -290,11 +320,258 @@ def probe_duration(video_path: str) -> float:
     return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
 
-def acquire_source(source: str, workdir: str, log: Callable[[str], None]) -> str:
+_BILIBILI_API_HEADERS = {
+    "User-Agent": "curl/8.12.1",
+    "Referer": "https://www.bilibili.com/",
+    "Origin": "https://www.bilibili.com",
+}
+_BILIBILI_STREAM_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://www.bilibili.com/",
+}
+
+
+def _bilibili_video_key(source: str) -> tuple[str, int] | None:
+    parsed = urlparse(source)
+    if "bilibili.com" not in parsed.netloc.lower():
+        return None
+    match = re.search(r"/video/(BV[0-9A-Za-z]+|av\d+)", parsed.path, re.IGNORECASE)
+    if not match:
+        return None
+    page_text = parse_qs(parsed.query).get("p", ["1"])[0]
+    page = int(page_text) if page_text.isdigit() else 1
+    return match.group(1), max(1, page)
+
+
+def _bilibili_stream_url(item: dict) -> str:
+    return str(item.get("baseUrl") or item.get("base_url") or item.get("url") or "")
+
+
+def _resolve_bilibili_streams(source: str) -> dict | None:
+    """Resolve Bilibili streams through its API instead of the blocked webpage."""
+    key = _bilibili_video_key(source)
+    if not key:
+        return None
+
+    import requests
+
+    video_id, page = key
+    with requests.Session() as session:
+        session.headers.update(_BILIBILI_API_HEADERS)
+        view_response = session.get(
+            "https://api.bilibili.com/x/web-interface/view",
+            params={"bvid": video_id} if video_id.lower().startswith("bv") else {"aid": video_id[2:]},
+            timeout=20,
+        )
+        view_response.raise_for_status()
+        view_payload = view_response.json()
+        if view_payload.get("code") != 0:
+            raise RuntimeError("B 站视频信息接口返回失败：" + str(view_payload.get("message") or ""))
+
+        video = view_payload.get("data") or {}
+        pages = video.get("pages") or []
+        if page > len(pages):
+            raise RuntimeError(f"B 站视频不存在第 {page} 个分 P")
+        page_info = pages[page - 1] if pages else video
+        cid = page_info.get("cid") or video.get("cid")
+        if not cid:
+            raise RuntimeError("B 站视频缺少 cid，无法解析播放地址")
+
+        play_response = session.get(
+            "https://api.bilibili.com/x/player/playurl",
+            params={
+                "bvid": video.get("bvid") or video_id,
+                "cid": cid,
+                "qn": 80,
+                "fnval": 16,
+                "fourk": 1,
+            },
+            timeout=20,
+        )
+        play_response.raise_for_status()
+        play_payload = play_response.json()
+        if play_payload.get("code") != 0:
+            raise RuntimeError("B 站播放地址接口返回失败：" + str(play_payload.get("message") or ""))
+
+        play_data = play_payload.get("data") or {}
+        dash = play_data.get("dash") or {}
+        video_items = [
+            item
+            for item in (dash.get("video") or [])
+            if _bilibili_stream_url(item)
+        ]
+        audio_items = [
+            item
+            for item in (dash.get("audio") or [])
+            if _bilibili_stream_url(item)
+        ]
+
+        if video_items and audio_items:
+            avc_items = [
+                item
+                for item in video_items
+                if int(item.get("codecid") or 0) == 7
+            ]
+            compact_items = [
+                item
+                for item in avc_items
+                if 0 < int(item.get("height") or 0) <= 720
+            ]
+            video_item = max(
+                compact_items or avc_items or video_items,
+                key=lambda item: int(item.get("bandwidth") or 0),
+            )
+            audio_item = max(
+                audio_items,
+                key=lambda item: int(item.get("bandwidth") or 0),
+            )
+            return {
+                "video_url": _bilibili_stream_url(video_item),
+                "audio_url": _bilibili_stream_url(audio_item),
+                "headers": dict(_BILIBILI_STREAM_HEADERS),
+                "audio_headers": dict(_BILIBILI_STREAM_HEADERS),
+                "title": str(video.get("title") or ""),
+                "duration": float(video.get("duration") or 0),
+            }
+
+        durl_items = [
+            item
+            for item in (play_data.get("durl") or [])
+            if _bilibili_stream_url(item)
+        ]
+        if len(durl_items) == 1:
+            return {
+                "video_url": _bilibili_stream_url(durl_items[0]),
+                "audio_url": "",
+                "headers": dict(_BILIBILI_STREAM_HEADERS),
+                "title": str(video.get("title") or ""),
+                "duration": float(video.get("duration") or 0),
+            }
+
+    return None
+
+
+def _run_cancelable(
+    command: list[str],
+    cancel_event: threading.Event | None = None,
+) -> subprocess.CompletedProcess:
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    tail: list[str] = []
+    assert process.stdout is not None
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            raise JobCancelled("任务已取消")
+        line = process.stdout.readline()
+        if not line:
+            break
+        text = _decode(line).strip()
+        if text:
+            tail.append(text)
+            tail = tail[-20:]
+    process.wait()
+    return subprocess.CompletedProcess(
+        command,
+        process.returncode,
+        b"",
+        "\n".join(tail).encode("utf-8"),
+    )
+
+
+def _download_bilibili(
+    source: str,
+    workdir: str,
+    log: Callable[[str], None],
+    cancel_event: threading.Event | None = None,
+) -> str | None:
+    _raise_if_cancelled(cancel_event)
+    streams = _resolve_bilibili_streams(source)
+    _raise_if_cancelled(cancel_event)
+    if not streams:
+        return None
+
+    output_path = os.path.join(workdir, "source.mp4")
+    headers = streams.get("headers") or {}
+    audio_headers = streams.get("audio_headers") or headers
+    command = [
+        ffmpeg_exe(),
+        "-y",
+        "-user_agent",
+        str(headers.get("User-Agent") or ""),
+        "-referer",
+        str(headers.get("Referer") or "https://www.bilibili.com/"),
+        "-i",
+        streams["video_url"],
+    ]
+    if streams.get("audio_url"):
+        command.extend(
+            [
+                "-user_agent",
+                str(audio_headers.get("User-Agent") or headers.get("User-Agent") or ""),
+                "-referer",
+                str(audio_headers.get("Referer") or "https://www.bilibili.com/"),
+                "-i",
+                streams["audio_url"],
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+            ]
+        )
+    command.extend(
+        [
+            "-c",
+            "copy",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            "-loglevel",
+            "error",
+            output_path,
+        ]
+    )
+    log("正在通过 B 站专用接口下载视频...")
+    result = _run_cancelable(command, cancel_event)
+    if result.returncode != 0 or not os.path.isfile(output_path):
+        detail = _decode(result.stderr)[-1200:]
+        raise RuntimeError("B 站视频下载失败：" + detail)
+    return output_path
+
+
+def acquire_source(
+    source: str,
+    workdir: str,
+    log: Callable[[str], None],
+    cancel_event: threading.Event | None = None,
+) -> str:
+    _raise_if_cancelled(cancel_event)
     if not is_url(source):
         if not os.path.isfile(source):
             raise FileNotFoundError(f"视频文件不存在：{source}")
         return os.path.abspath(source)
+
+    if _bilibili_video_key(source):
+        try:
+            downloaded = _download_bilibili(source, workdir, log, cancel_event)
+            if downloaded:
+                return downloaded
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            log(f"B 站专用下载失败，改用通用下载器：{exc}")
 
     try:
         import yt_dlp
@@ -311,9 +588,13 @@ def acquire_source(source: str, workdir: str, log: Callable[[str], None]) -> str
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
+        "progress_hooks": [
+            lambda _status: _raise_if_cancelled(cancel_event),
+        ],
     }
     with yt_dlp.YoutubeDL(options) as downloader:
         downloader.download([source])
+    _raise_if_cancelled(cancel_event)
     candidates = sorted(glob.glob(os.path.join(workdir, "source.*")))
     if not candidates:
         raise RuntimeError("视频下载完成，但没有找到输出文件")
@@ -339,10 +620,25 @@ def _preview_headers(info: dict, selected: dict) -> dict:
     return headers
 
 
-def resolve_preview_streams(source: str, log: Callable[[str], None]) -> dict | None:
+def resolve_preview_streams(
+    source: str,
+    log: Callable[[str], None],
+    cancel_event: threading.Event | None = None,
+) -> dict | None:
     """Resolve a browser-friendly preview without waiting for the full download."""
+    _raise_if_cancelled(cancel_event)
     if not is_url(source):
         return None
+    if _bilibili_video_key(source):
+        try:
+            preview = _resolve_bilibili_streams(source)
+            if preview:
+                return preview
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            log(f"B 站专用预览解析失败，改用通用解析器：{exc}")
+
     try:
         import yt_dlp
     except ImportError:
@@ -358,6 +654,7 @@ def resolve_preview_streams(source: str, log: Callable[[str], None]) -> dict | N
     }
     with yt_dlp.YoutubeDL(options) as downloader:
         info = downloader.extract_info(source, download=False)
+    _raise_if_cancelled(cancel_event)
 
     formats = [
         item
@@ -413,7 +710,9 @@ def split_audio(
     workdir: str,
     chunk_seconds: int,
     log: Callable[[str], None],
+    cancel_event: threading.Event | None = None,
 ) -> list[str]:
+    _raise_if_cancelled(cancel_event)
     pattern = os.path.join(workdir, "chunk_*.mp3")
     for old_path in glob.glob(pattern):
         os.remove(old_path)
@@ -437,12 +736,18 @@ def split_audio(
         str(chunk_seconds),
         "-reset_timestamps",
         "1",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-loglevel",
+        "error",
         template,
     ]
     log("正在提取音频...")
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    result = _run_cancelable(command, cancel_event)
     if result.returncode != 0:
         raise RuntimeError("音频提取失败：" + _decode(result.stderr)[-1200:])
+    _raise_if_cancelled(cancel_event)
     chunks = sorted(glob.glob(pattern))
     if not chunks:
         raise RuntimeError("没有检测到可用音轨")
@@ -455,7 +760,9 @@ def transcribe_local(
     chunk_seconds: int,
     log: Callable[[str], None],
     on_partial: Callable[[list[dict], int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[dict]:
+    _raise_if_cancelled(cancel_event)
     if not os.path.isfile(LOCAL_PYTHON):
         raise RuntimeError("本地 Whisper 运行时不存在")
     output_path = os.path.join(ROOT, "_local_transcript.json")
@@ -490,6 +797,14 @@ def transcribe_local(
     )
     assert process.stdout is not None
     for raw_line in iter(process.stdout.readline, b""):
+        if cancel_event is not None and cancel_event.is_set():
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            raise JobCancelled("任务已取消")
         line = _decode(raw_line).strip()
         if line:
             if line.startswith("PARTIAL ") and on_partial:
@@ -506,6 +821,7 @@ def transcribe_local(
     process.wait()
     if process.returncode != 0 or not os.path.exists(output_path):
         raise RuntimeError("本地语音转写失败")
+    _raise_if_cancelled(cancel_event)
 
     with open(output_path, "r", encoding="utf-8") as handle:
         segments = json.load(handle)
@@ -531,6 +847,13 @@ def models_url(base_url: str) -> str:
     if base.endswith("/v1"):
         return base + "/models"
     return base + "/v1/models"
+
+
+def transcription_url(base_url: str) -> str:
+    base = (base_url or "").strip().rstrip("/")
+    if base.endswith("/audio/transcriptions") or "/nonstandard/asr/" in base:
+        return base
+    return base + "/audio/transcriptions"
 
 
 def list_models(config: dict) -> list[str]:
@@ -569,44 +892,166 @@ def list_models(config: dict) -> list[str]:
     return sorted(models, key=str.casefold)
 
 
+def _cloud_error_message(response) -> str:
+    try:
+        payload = response.json()
+    except (TypeError, ValueError):
+        payload = None
+
+    message = ""
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            message = error.get("message") or error.get("detail") or ""
+        elif isinstance(error, str):
+            message = error
+        if not message:
+            message = payload.get("message") or payload.get("detail") or ""
+    if not message:
+        message = getattr(response, "text", "") or ""
+    return str(message).strip()
+
+
+def _is_quota_exhausted_response(response) -> bool:
+    if response.status_code != 429:
+        return False
+    message = "".join(_cloud_error_message(response).lower().split())
+    markers = (
+        "额度已用尽",
+        "钱包积分为0",
+        "quotaexhausted",
+        "insufficient_quota",
+        "creditbalance",
+    )
+    return any(marker in message for marker in markers)
+
+
 def transcribe_cloud(
     chunks: list[str],
     cloud_config: dict,
     chunk_seconds: int,
     log: Callable[[str], None],
     on_partial: Callable[[list[dict], int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[dict]:
+    _raise_if_cancelled(cancel_event)
     import requests
 
     if not cloud_config.get("api_key"):
         raise RuntimeError("云端转写尚未配置 API Key")
-    endpoint = cloud_config["base_url"].rstrip("/") + "/audio/transcriptions"
+    endpoint = transcription_url(cloud_config["base_url"])
     headers = {"Authorization": "Bearer " + cloud_config["api_key"]}
+    request_interval = max(
+        0.0,
+        float(cloud_config.get("request_interval_seconds", 3)),
+    )
+    max_retries = max(0, int(cloud_config.get("max_retries", 6)))
     segments = []
+    last_request_at = 0.0
     for index, chunk in enumerate(chunks):
+        _raise_if_cancelled(cancel_event)
         log(f"云端转写 {index + 1}/{len(chunks)}")
-        with open(chunk, "rb") as handle:
-            response = requests.post(
-                endpoint,
-                headers=headers,
-                data={
-                    "model": cloud_config.get("model", "FunAudioLLM/SenseVoiceSmall"),
-                    "response_format": "json",
-                },
-                files={"file": (os.path.basename(chunk), handle, "audio/mpeg")},
-                timeout=600,
-            )
+        response = None
+        for attempt in range(max_retries + 1):
+            _raise_if_cancelled(cancel_event)
+            wait_before = request_interval - (time.monotonic() - last_request_at)
+            if wait_before > 0:
+                _wait_or_cancel(wait_before, cancel_event)
+            last_request_at = time.monotonic()
+            try:
+                with open(chunk, "rb") as handle:
+                    response = requests.post(
+                        endpoint,
+                        headers=headers,
+                        data={
+                            "model": cloud_config.get(
+                                "model", "FunAudioLLM/SenseVoiceSmall"
+                            ),
+                            "response_format": "verbose_json",
+                        },
+                        files={
+                            "file": (os.path.basename(chunk), handle, "audio/mpeg")
+                        },
+                        timeout=(10, 300),
+                    )
+                _raise_if_cancelled(cancel_event)
+            except requests.RequestException as exc:
+                if attempt >= max_retries:
+                    raise RuntimeError(
+                        "云端转写网络请求失败，已重试到上限"
+                    ) from exc
+                wait_seconds = min(60, 5 * (2 ** attempt))
+                log(
+                    f"云端转写网络异常，{wait_seconds} 秒后重试 "
+                    f"({attempt + 1}/{max_retries})"
+                )
+                _wait_or_cancel(wait_seconds, cancel_event)
+                continue
+
+            if response.status_code == 429 or 500 <= response.status_code < 600:
+                server_message = _cloud_error_message(response)
+                if _is_quota_exhausted_response(response):
+                    detail = f"：{server_message}" if server_message else ""
+                    raise RuntimeError(f"云端转写额度已用尽，请等待额度刷新{detail}")
+                if attempt >= max_retries:
+                    if response.status_code == 429:
+                        detail = f"：{server_message}" if server_message else ""
+                        raise RuntimeError(
+                            "云端转写请求过于频繁，已重试到上限，请稍后再试"
+                            + detail
+                        )
+                    response.raise_for_status()
+                retry_after = response.headers.get("Retry-After", "").strip()
+                try:
+                    wait_seconds = float(retry_after)
+                except ValueError:
+                    wait_seconds = 0
+                if wait_seconds <= 0:
+                    wait_seconds = min(60, 5 * (2 ** attempt))
+                wait_seconds = min(120, wait_seconds)
+                reason = "触发限流" if response.status_code == 429 else "服务暂不可用"
+                log(
+                    f"云端转写{reason}，{wait_seconds:g} 秒后重试 "
+                    f"({attempt + 1}/{max_retries})"
+                )
+                _wait_or_cancel(wait_seconds, cancel_event)
+                continue
+            break
+
+        if response is None:
+            raise RuntimeError("云端转写没有收到响应")
         response.raise_for_status()
-        text = str(response.json().get("text") or "").strip()
-        start = index * chunk_seconds
-        segments.append(
-            {
-                "start": start,
-                "end": start + chunk_seconds,
-                "text": text,
-                "chunk": index,
-            }
-        )
+        payload = response.json()
+        chunk_start = index * chunk_seconds
+        chunk_segments = []
+        for item in payload.get("segments") or []:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            start = chunk_start + float(item.get("start") or 0)
+            end = chunk_start + float(item.get("end") or start - chunk_start)
+            chunk_segments.append(
+                {
+                    "start": round(start, 2),
+                    "end": round(max(start, end), 2),
+                    "text": text,
+                    "chunk": index,
+                }
+            )
+        if not chunk_segments:
+            text = str(payload.get("text") or "").strip()
+            if text:
+                chunk_segments.append(
+                    {
+                        "start": chunk_start,
+                        "end": chunk_start + chunk_seconds,
+                        "text": text,
+                        "chunk": index,
+                    }
+                )
+        segments.extend(chunk_segments)
         if on_partial:
             on_partial(list(segments), index + 1, len(chunks))
     return segments
@@ -879,6 +1324,37 @@ def _merge_chapters(first: dict, second: dict) -> dict:
     }
 
 
+def _snap_chapter_starts(
+    chapters: list[dict],
+    transcript: list[dict],
+    duration: float,
+) -> None:
+    candidates = sorted(
+        {
+            round(float(segment.get("offset") or 0), 2)
+            for segment in transcript
+            if 0 <= float(segment.get("offset") or 0) < (duration or float("inf"))
+        }
+    )
+    if len(candidates) < 2:
+        return
+
+    previous_start = 0.0
+    for chapter in chapters[1:]:
+        start = float(chapter["start"])
+        valid = [
+            candidate
+            for candidate in candidates
+            if candidate > previous_start + 15
+            and (not duration or candidate < duration)
+        ]
+        if valid:
+            nearest = min(valid, key=lambda candidate: abs(candidate - start))
+            if abs(nearest - start) <= 35:
+                chapter["start"] = nearest
+        previous_start = float(chapter["start"])
+
+
 def _normalize_outline(
     raw: dict,
     title: str,
@@ -921,6 +1397,7 @@ def _normalize_outline(
 
     chapters.sort(key=lambda item: item["start"])
     chapters[0]["start"] = 0.0
+    _snap_chapter_starts(chapters, transcript, duration)
     deduplicated = []
     for chapter in chapters:
         if deduplicated and chapter["start"] <= deduplicated[-1]["start"] + 15:
@@ -1664,7 +2141,9 @@ def process_video(
     on_workdir: Callable[[str], None] | None = None,
     on_video_ready: Callable[[str, float], None] | None = None,
     on_preview_ready: Callable[[dict], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict:
+    _raise_if_cancelled(cancel_event)
     config = load_config()
     source = str(request.get("source") or "").strip()
     if not source:
@@ -1684,13 +2163,17 @@ def process_video(
     log(f"输出目录：{workdir}")
     if is_url(source) and on_preview_ready:
         try:
-            preview = resolve_preview_streams(source, log)
+            preview = resolve_preview_streams(source, log, cancel_event)
+            _raise_if_cancelled(cancel_event)
             if preview:
                 on_preview_ready(preview)
                 log("边下载边看已就绪，后台继续下载完整视频")
+        except JobCancelled:
+            raise
         except Exception as exc:
             log(f"预览流解析失败，仍会继续下载完整视频：{exc}")
-    video_path = acquire_source(source, workdir, log)
+    video_path = acquire_source(source, workdir, log, cancel_event)
+    _raise_if_cancelled(cancel_event)
     duration = probe_duration(video_path)
     progress(8, "视频已载入")
     log(f"视频时长：{fmt_ts(duration)}")
@@ -1706,7 +2189,8 @@ def process_video(
             )
         ),
     )
-    chunks = split_audio(video_path, workdir, chunk_seconds, log)
+    chunks = split_audio(video_path, workdir, chunk_seconds, log, cancel_event)
+    _raise_if_cancelled(cancel_event)
     progress(15, "音频已提取")
 
     def publish_partial(raw_segments: list[dict], completed: int, total: int) -> None:
@@ -1717,25 +2201,31 @@ def process_video(
         log(f"时间轴已更新：{len(partial)} 个片段")
 
     engine = request.get("engine") or config["asr"].get("engine", "local")
-    if engine == "cloud":
-        raw_segments = transcribe_cloud(
-            chunks,
-            config["asr"]["cloud"],
-            chunk_seconds,
-            log,
-            on_partial=publish_partial,
-        )
-    else:
-        raw_segments = transcribe_local(
-            chunks,
-            config["asr"]["local"],
-            chunk_seconds,
-            log,
-            on_partial=publish_partial,
-        )
+    with ASR_LOCK:
+        _raise_if_cancelled(cancel_event)
+        if engine == "cloud":
+            raw_segments = transcribe_cloud(
+                chunks,
+                config["asr"]["cloud"],
+                chunk_seconds,
+                log,
+                on_partial=publish_partial,
+                cancel_event=cancel_event,
+            )
+        else:
+            raw_segments = transcribe_local(
+                chunks,
+                config["asr"]["local"],
+                chunk_seconds,
+                log,
+                on_partial=publish_partial,
+                cancel_event=cancel_event,
+            )
+    _raise_if_cancelled(cancel_event)
     progress(48, "语音转写完成")
 
     transcript = write_transcript(workdir, title, raw_segments)
+    _raise_if_cancelled(cancel_event)
     log(f"已生成 {len(transcript)} 个转写片段，开始分析课程主线")
     progress(50, "AI 正在理解课程主线")
     outline = build_course_outline(
@@ -1746,12 +2236,14 @@ def process_video(
         config["llm"],
         log,
     )
+    _raise_if_cancelled(cancel_event)
     chapters = write_semantic_timeline(workdir, outline)
     write_outline_handout(workdir, outline)
     progress(58, f"课程结构已整理为 {len(chapters)} 个章节")
     log(f"章节时间轴已生成：{len(chapters)} 个章节")
 
     frames = []
+    _raise_if_cancelled(cancel_event)
     if config["vision"].get("enabled", True):
         try:
             from vision import analyze_video_frames
@@ -1767,10 +2259,14 @@ def process_video(
                 ),
                 log=log,
             )
+            _raise_if_cancelled(cancel_event)
+        except JobCancelled:
+            raise
         except Exception as exc:
             log(f"画面理解已跳过：{exc}")
     progress(76, "画面分析完成")
 
+    _raise_if_cancelled(cancel_event)
     handout_path = generate_notes(
         workdir,
         title,
@@ -1781,7 +2277,9 @@ def process_video(
         config["llm"],
         log,
     )
+    _raise_if_cancelled(cancel_event)
     progress(90, "讲义已生成")
+    _raise_if_cancelled(cancel_event)
     pdf_path = make_pdf(workdir, title, log)
     progress(100, "全部完成")
 

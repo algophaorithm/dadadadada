@@ -508,6 +508,64 @@ button:disabled {
   line-height: 1.65;
 }
 
+.note-progress {
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 24px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.note-progress .empty-icon svg {
+  animation: note-progress-spin 1.4s linear infinite;
+}
+
+.note-progress strong {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.note-progress p {
+  max-width: 360px;
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.65;
+}
+
+.note-progress-meter {
+  width: min(280px, 78%);
+  height: 4px;
+  margin-top: 8px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--panel-soft);
+}
+
+.note-progress-meter span {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: var(--accent-fill);
+  transition: width 220ms ease;
+}
+
+.note-progress-value {
+  color: var(--accent);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes note-progress-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .timestamp {
   width: 100%;
   min-height: 58px;

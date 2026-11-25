@@ -61,6 +61,7 @@
     openOutput: $("#open-output"),
     sourceDialog: $("#source-dialog"),
     browseLocal: $("#browse-local"),
+    localVideoInput: $("#local-video-input"),
     videoUrl: $("#video-url"),
     useUrl: $("#use-url"),
     toast: $("#toast"),
@@ -77,6 +78,7 @@
     activeSegment: -1,
     toastTimer: null,
     lastRenderedNote: "",
+    noteReady: false,
     modelDiscoveryTimer: null,
     modelDiscoverySeq: 0,
     discoveredModels: [],
@@ -324,6 +326,9 @@
     } else {
       setJobStatus(`${value}%`, "running");
     }
+    if (!app.noteReady) {
+      renderNoteProgress(message || "正在生成课程笔记", value);
+    }
   }
 
   function setVideoEmpty(show, title, description) {
@@ -343,6 +348,27 @@
     dom.playToggle.innerHTML = icon(paused ? "play" : "pause");
     refreshIcons();
     dom.playToggle.setAttribute("aria-label", paused ? "播放视频" : "暂停视频");
+  }
+
+  function isPlayInterrupted(error) {
+    return (
+      error?.name === "AbortError" ||
+      /interrupted by a call to pause\(\)/i.test(String(error?.message || ""))
+    );
+  }
+
+  async function playMedia(media) {
+    if (!media) return false;
+    try {
+      const request = media.play();
+      if (request && typeof request.then === "function") {
+        await request;
+      }
+      return true;
+    } catch (error) {
+      if (isPlayInterrupted(error)) return false;
+      throw error;
+    }
   }
 
   function updateVolumeIcon() {
@@ -480,7 +506,7 @@
       setVideoEmpty(
         true,
         "远程视频已加入",
-        "点击“边看边生成”后会先下载视频，随后即可在播放器中查看。",
+        "视频会在后台自动下载，随后即可在播放器中查看并同步生成笔记。",
       );
     } else {
       attachVideoSource("");
@@ -593,18 +619,77 @@
     app.activeSegment = index;
   }
 
+  function renderNoteProgress(message, progress) {
+    const value = Math.max(0, Math.min(100, Number(progress) || 0));
+    let progressView = $(".note-progress", dom.noteContent);
+    if (!progressView) {
+      dom.noteContent.innerHTML = `
+        <div class="note-progress" role="status" aria-live="polite">
+          <span class="empty-icon">${icon("loader-circle")}</span>
+          <strong class="note-progress-title"></strong>
+          <p>正在提取课程音频、识别讲解并整理课程笔记。</p>
+          <div class="note-progress-meter" aria-hidden="true"><span></span></div>
+          <small class="note-progress-value"></small>
+        </div>`;
+      progressView = $(".note-progress", dom.noteContent);
+      refreshIcons();
+    }
+    setText($(".note-progress-title", progressView), message || "正在生成课程笔记");
+    setText($(".note-progress-value", progressView), `${value}%`);
+    const fill = $(".note-progress-meter span", progressView);
+    if (fill) fill.style.width = `${value}%`;
+    setText(dom.noteStatus, value ? `正在生成 · ${value}%` : "正在生成");
+    dom.openPdf.disabled = true;
+    app.lastRenderedNote = "";
+    app.noteReady = false;
+  }
+
+  function renderNoteState(iconName, title, description, status) {
+    dom.noteContent.innerHTML = `
+      <div class="note-empty">
+        <span class="empty-icon">${icon(iconName)}</span>
+        <strong></strong>
+        <p></p>
+      </div>`;
+    setText($(".note-empty strong", dom.noteContent), title);
+    setText($(".note-empty p", dom.noteContent), description);
+    setText(dom.noteStatus, status);
+    dom.openPdf.disabled = true;
+    app.lastRenderedNote = "";
+    app.noteReady = false;
+    refreshIcons();
+  }
+
   function renderNote(note) {
     if (!note || !note.ready) {
-      dom.noteContent.innerHTML = `
-        <div class="note-empty">
-          <span class="empty-icon">${icon("notebook-pen")}</span>
-          <strong>还没有课程笔记</strong>
-          <p>选择视频后点击“边看边生成”，课程结构和精炼讲义会显示在这里。</p>
-        </div>`;
-      setText(dom.noteStatus, "等待生成");
-      dom.openPdf.disabled = true;
-      app.lastRenderedNote = "";
-      refreshIcons();
+      if (app.job?.status === "running") {
+        renderNoteProgress(app.job.message || "正在生成课程笔记", app.job.progress);
+        return;
+      }
+      if (app.job?.status === "failed") {
+        renderNoteState(
+          "circle-alert",
+          "课程笔记生成失败",
+          app.job.error || app.job.message || "请检查视频或模型配置后重试。",
+          "生成失败",
+        );
+        return;
+      }
+      if (app.job?.status === "cancelled") {
+        renderNoteState(
+          "circle-pause",
+          "课程笔记已取消",
+          "重新打开视频或点击“重新生成”即可继续。",
+          "已取消",
+        );
+        return;
+      }
+      renderNoteState(
+        "notebook-pen",
+        "还没有课程笔记",
+        "打开视频后会自动生成课程结构、时间戳和精炼讲义。",
+        "等待生成",
+      );
       return;
     }
     const phaseLabels = {
@@ -616,6 +701,7 @@
       dom.noteContent.innerHTML = note.html || "";
       app.lastRenderedNote = note.html || "";
     }
+    app.noteReady = true;
     setText(dom.noteStatus, phaseLabels[note.phase] || "已生成");
     dom.openPdf.disabled = !note.pdf_ready;
   }
@@ -748,20 +834,45 @@
     const status = job.status || "running";
     const progress = Number(job.progress) || 0;
     if (status === "running") {
+      dom.processVideo.hidden = true;
       dom.processVideo.disabled = true;
       dom.jobProgress.hidden = false;
       setJobProgress(progress, job.message || "处理中");
     } else if (status === "complete") {
+      dom.processVideo.hidden = true;
       dom.processVideo.disabled = false;
       dom.jobProgress.hidden = false;
       setJobStatus("生成完成", "");
       if (dom.progressValue) dom.progressValue.style.width = "100%";
     } else if (status === "failed") {
+      dom.processVideo.hidden = false;
       dom.processVideo.disabled = false;
       dom.jobProgress.hidden = false;
       setJobStatus("生成失败", "error");
+      if (!app.noteReady) {
+        renderNoteState(
+          "circle-alert",
+          "课程笔记生成失败",
+          job.error || job.message || "请检查视频或模型配置后重试。",
+          "生成失败",
+        );
+      }
       showToast(job.error || job.message || "生成失败", "error");
+    } else if (status === "cancelled") {
+      dom.processVideo.hidden = false;
+      dom.processVideo.disabled = false;
+      dom.jobProgress.hidden = false;
+      setJobStatus("已取消", "");
+      if (!app.noteReady) {
+        renderNoteState(
+          "circle-pause",
+          "课程笔记已取消",
+          "重新打开视频或点击“重新生成”即可继续。",
+          "已取消",
+        );
+      }
     } else {
+      dom.processVideo.hidden = true;
       dom.processVideo.disabled = false;
     }
   }
@@ -858,23 +969,97 @@
     if (result.video?.available) {
       setVideoEmpty(false);
     }
+    const processStarted = await startProcess();
+    return { ...result, processStarted };
   }
 
-  async function chooseLocalVideo() {
-    dom.browseLocal.disabled = true;
-    try {
-      const result = await requestJson("/api/select-video", {
-        method: "POST",
-        body: "{}",
+  function chooseLocalVideo() {
+    dom.localVideoInput.value = "";
+    dom.localVideoInput.click();
+  }
+
+  function uploadVideoFile(file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest();
+      request.open(
+        "POST",
+        `/api/upload-video?filename=${encodeURIComponent(file.name)}`,
+      );
+      request.setRequestHeader(
+        "Content-Type",
+        file.type || "application/octet-stream",
+      );
+      request.upload.addEventListener("progress", (event) => {
+        if (event.lengthComputable && event.total > 0) {
+          onProgress(event.loaded / event.total);
+        }
       });
-      if (!result.path) return;
-      await openVideo({ path: result.path });
-      dom.sourceDialog.close();
-      showToast("视频已打开，点击“边看边生成”开始处理", "success");
+      request.addEventListener("load", () => {
+        let data = {};
+        try {
+          data = JSON.parse(request.responseText || "{}");
+        } catch {
+          data = {};
+        }
+        if (request.status >= 200 && request.status < 300) {
+          resolve(data);
+          return;
+        }
+        reject(
+          new Error(
+            data.error || `视频上传失败（HTTP ${request.status || "未知"}）`,
+          ),
+        );
+      });
+      request.addEventListener("error", () => {
+        reject(new Error("视频上传失败，请检查网络连接"));
+      });
+      request.addEventListener("abort", () => {
+        reject(new Error("视频上传已取消"));
+      });
+      request.send(file);
+    });
+  }
+
+  async function uploadLocalVideo(file) {
+    if (!file) return;
+    dom.browseLocal.disabled = true;
+    dom.sourceDialog.close();
+    dom.processVideo.hidden = true;
+    setJobStatus("正在上传", "running");
+    dom.jobProgress.hidden = false;
+    setJobProgress(0, "正在上传视频");
+    try {
+      const result = await uploadVideoFile(file, (ratio) => {
+        const percent = Math.min(100, Math.max(0, Math.round(ratio * 100)));
+        setJobProgress(
+          Math.max(1, Math.round(percent / 10)),
+          `正在上传视频 ${percent}%`,
+        );
+      });
+      app.state = result;
+      renderVideoState();
+      await Promise.all([loadTimeline(), loadNote()]);
+      setVideoEmpty(false);
+      const processStarted = await startProcess();
+      if (processStarted) {
+        showToast("视频已上传，正在自动生成课程笔记", "success");
+      }
     } catch (error) {
+      setJobStatus("上传失败", "error");
+      dom.jobProgress.hidden = true;
+      if (!app.noteReady) {
+        renderNoteState(
+          "circle-alert",
+          "视频上传失败",
+          error.message,
+          "上传失败",
+        );
+      }
       showToast(error.message, "error");
     } finally {
       dom.browseLocal.disabled = false;
+      dom.localVideoInput.value = "";
     }
   }
 
@@ -887,10 +1072,12 @@
     }
     dom.useUrl.disabled = true;
     try {
-      await openVideo({ url });
+      const opened = await openVideo({ url });
       dom.sourceDialog.close();
       dom.videoUrl.value = "";
-      showToast("视频链接已加入，点击“边看边生成”开始下载和处理", "success");
+      if (opened.processStarted) {
+        showToast("视频链接已加入，正在自动下载并生成课程笔记", "success");
+      }
     } catch (error) {
       showToast(error.message, "error");
     } finally {
@@ -901,8 +1088,9 @@
   async function startProcess() {
     if (!app.state?.video?.source) {
       dom.sourceDialog.showModal();
-      return;
+      return false;
     }
+    dom.processVideo.hidden = true;
     dom.processVideo.disabled = true;
     setJobStatus("准备开始", "running");
     dom.jobProgress.hidden = false;
@@ -917,10 +1105,21 @@
       });
       applyJob(data.job);
       if (data.job?.id) startPolling(data.job.id);
+      return true;
     } catch (error) {
+      dom.processVideo.hidden = false;
       dom.processVideo.disabled = false;
       setJobStatus("启动失败", "error");
+      if (!app.noteReady) {
+        renderNoteState(
+          "circle-alert",
+          "课程笔记未能启动",
+          error.message,
+          "启动失败",
+        );
+      }
       showToast(error.message, "error");
+      return false;
     }
   }
 
@@ -1157,11 +1356,11 @@
     dom.playToggle.addEventListener("click", async () => {
       if (dom.video.paused) {
         const audioPlay = hasPreviewAudio()
-          ? app.previewAudio.play().catch(() => {})
-          : Promise.resolve();
+          ? playMedia(app.previewAudio)
+          : Promise.resolve(false);
         try {
-          await Promise.all([dom.video.play(), audioPlay]);
-          syncPreviewAudio(true);
+          const [videoStarted] = await Promise.all([playMedia(dom.video), audioPlay]);
+          if (videoStarted) syncPreviewAudio(true);
         } catch (error) {
           showToast(error.message, "error");
         }
@@ -1192,6 +1391,9 @@
     dom.openVideo.addEventListener("click", () => dom.sourceDialog.showModal());
     dom.emptyOpenVideo.addEventListener("click", () => dom.sourceDialog.showModal());
     dom.browseLocal.addEventListener("click", chooseLocalVideo);
+    dom.localVideoInput.addEventListener("change", () => {
+      uploadLocalVideo(dom.localVideoInput.files?.[0]);
+    });
     dom.useUrl.addEventListener("click", useVideoUrl);
     dom.videoUrl.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {

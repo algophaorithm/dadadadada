@@ -59,6 +59,23 @@ Q: 本地转写失败？
       源码版请安装 requirements.txt 中的 faster-whisper。未附模型时使用 small 模型，
       首次运行需要联网下载；也可以在 API 配置中切换云端转写。
 
+Q: 怎样把本地 Whisper 提供给其他程序？
+   A: 双击 start-whisper-api.bat。服务默认监听 http://127.0.0.1:9000，
+      接口为 /v1/audio/transcriptions，兼容 OpenAI 的 multipart 上传格式。
+      默认 API Key 是 local。
+      在当前项目中，把语音转写切到“云端转写”，Base URL 填
+      http://127.0.0.1:9000/v1，API Key 填 local，模型填 small。
+      默认只监听本机；不要直接改成 0.0.0.0 暴露到公网。
+
+Q: 服务器上的网站怎样使用本机 Whisper？
+   A: 双击 start-remote-whisper-tunnel.bat，并保持窗口开启。
+      它会建立 SSH 反向隧道，把服务器的 127.0.0.1:19000
+      连接到本机的 127.0.0.1:9000，不需要开放公网端口。
+      服务器项目中的语音转写 Base URL 填：
+      http://127.0.0.1:19000/v1
+      API Key 填 local，模型填 small。
+      本机休眠、断网或关闭隧道后，服务器将暂时无法使用本地转写。
+
 Q: 视频链接下载失败？
    A: 确认链接可公开访问，并且 yt-dlp 支持该站点。部分站点需要登录或额外网络条件。
 

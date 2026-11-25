@@ -22,7 +22,23 @@ import pipeline
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(ROOT, "web")
+UPLOAD_DIR = os.path.join(ROOT, "uploads")
 STATE_PATH = os.path.join(ROOT, "app_state.json")
+MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024
+ALLOWED_VIDEO_EXTENSIONS = {
+    ".avi",
+    ".flv",
+    ".m4v",
+    ".mkv",
+    ".mov",
+    ".mp4",
+    ".mpeg",
+    ".mpg",
+    ".mts",
+    ".ts",
+    ".webm",
+    ".wmv",
+}
 
 STATE_LOCK = threading.RLock()
 JOB_LOCK = threading.RLock()
@@ -72,6 +88,7 @@ class JobState:
         self.started_at = time.time()
         self.finished_at = None
         self.lock = threading.RLock()
+        self.cancel_event = threading.Event()
 
     def set_progress(self, value: int, message: str) -> None:
         with self.lock:
@@ -100,12 +117,25 @@ class JobState:
             self.preview_stream_url = stream_url
             self.preview_audio_url = audio_url
 
-    def finish(self, result=None, error: str = "") -> None:
+    def cancel(self, message: str = "收到新任务，正在取消旧任务") -> None:
+        with self.lock:
+            if self.status != "running":
+                return
+            self.cancel_event.set()
+            self.message = message
+            stamp = datetime.now().strftime("%H:%M:%S")
+            self.logs.append(f"[{stamp}] {message}")
+            self.logs = self.logs[-80:]
+
+    def finish(self, result=None, error: str = "", cancelled: bool = False) -> None:
         with self.lock:
             self.result = result
             self.error = error
-            self.status = "failed" if error else "complete"
-            if not error:
+            if cancelled:
+                self.status = "cancelled"
+            else:
+                self.status = "failed" if error else "complete"
+            if not error and not cancelled:
                 self.progress = 100
             self.finished_at = time.time()
 
@@ -190,11 +220,66 @@ def open_path(path: str) -> None:
         subprocess.Popen(["xdg-open", path])
 
 
+def save_uploaded_video(
+    filename: str,
+    source,
+    content_length: int,
+    upload_dir: str | None = None,
+) -> tuple[str, str]:
+    if content_length <= 0:
+        raise ValueError("上传文件为空")
+    if content_length > MAX_UPLOAD_BYTES:
+        raise ValueError("视频文件超过 4 GB 上限")
+
+    original_name = os.path.basename(str(filename or "").replace("\\", "/"))
+    stem, extension = os.path.splitext(original_name)
+    extension = extension.lower()
+    if extension not in ALLOWED_VIDEO_EXTENSIONS:
+        raise ValueError("不支持的视频格式")
+
+    safe_stem = re.sub(r"[^\w.-]+", "_", stem.strip(), flags=re.UNICODE).strip("._-")
+    safe_stem = safe_stem or "video"
+    target_dir = upload_dir or UPLOAD_DIR
+    os.makedirs(target_dir, exist_ok=True)
+    target = os.path.join(
+        target_dir,
+        f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}_{safe_stem}{extension}",
+    )
+
+    remaining = content_length
+    try:
+        with open(target, "wb") as handle:
+            while remaining > 0:
+                chunk = source.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise ValueError("视频上传中断，请重新上传")
+                handle.write(chunk)
+                remaining -= len(chunk)
+    except Exception:
+        try:
+            os.remove(target)
+        except OSError:
+            pass
+        raise
+
+    return target, stem.strip() or safe_stem
+
+
+def cancel_current_job(message: str) -> bool:
+    with JOB_LOCK:
+        job = CURRENT_JOB
+    if not job or job.status != "running":
+        return False
+    job.cancel(message)
+    return True
+
+
 def start_job(request: dict) -> JobState:
     global CURRENT_JOB
     with JOB_LOCK:
-        if CURRENT_JOB and CURRENT_JOB.status == "running":
-            raise RuntimeError("已有任务正在运行")
+        previous = CURRENT_JOB
+        if previous and previous.status == "running":
+            previous.cancel("检测到新任务，正在取消旧任务")
         job = JobState()
         CURRENT_JOB = job
     set_remote_preview(None)
@@ -204,18 +289,24 @@ def start_job(request: dict) -> JobState:
         job.log(message)
 
     def on_workdir(workdir: str) -> None:
+        if job.cancel_event.is_set():
+            return
         job.set_context(workdir=workdir)
         with STATE_LOCK:
             APP_STATE["workdir"] = workdir
         save_app_state()
 
     def on_video_ready(video_path: str, duration: float) -> None:
+        if job.cancel_event.is_set():
+            return
         job.set_context(video_path=video_path)
         with STATE_LOCK:
             APP_STATE["source"] = video_path
         save_app_state()
 
     def on_preview_ready(preview: dict) -> None:
+        if job.cancel_event.is_set():
+            return
         set_remote_preview(preview)
         job.set_preview(
             stream_url="/api/video/preview",
@@ -231,13 +322,19 @@ def start_job(request: dict) -> JobState:
                 on_workdir=on_workdir,
                 on_video_ready=on_video_ready,
                 on_preview_ready=on_preview_ready,
+                cancel_event=job.cancel_event,
             )
+            if job.cancel_event.is_set():
+                return
             with STATE_LOCK:
                 APP_STATE["source"] = result.get("video_path") or request.get("source", "")
                 APP_STATE["title"] = result.get("title", "")
                 APP_STATE["workdir"] = result.get("workdir", "")
             save_app_state()
             job.finish(result=result)
+        except pipeline.JobCancelled:
+            job.log("旧任务已取消")
+            job.finish(error="任务已取消", cancelled=True)
         except Exception as exc:
             job.log(f"失败：{exc}")
             job.finish(error=str(exc))
@@ -340,9 +437,43 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
-    def do_POST(self) -> None:
-        path = unquote(urlparse(self.path).path)
+    def receive_video_upload(self, parsed) -> None:
+        query = parse_qs(parsed.query)
+        filename = (query.get("filename") or [""])[0]
         try:
+            content_length = int(self.headers.get("Content-Length") or 0)
+        except ValueError as exc:
+            raise ValueError("上传长度无效") from exc
+        if content_length > MAX_UPLOAD_BYTES:
+            self.send_json({"error": "视频文件超过 4 GB 上限"}, 413)
+            return
+
+        try:
+            target, title = save_uploaded_video(
+                filename,
+                self.rfile,
+                content_length,
+            )
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, 400)
+            return
+
+        cancel_current_job("检测到新视频，正在取消旧任务")
+        with STATE_LOCK:
+            APP_STATE["source"] = target
+            APP_STATE["title"] = title
+            APP_STATE["workdir"] = ""
+        save_app_state()
+        set_remote_preview(None)
+        self.send_json(state_snapshot(), 201)
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        try:
+            if path == "/api/upload-video":
+                self.receive_video_upload(parsed)
+                return
             payload = self.read_json()
             if path == "/api/select-video":
                 selected = open_local_dialog()
@@ -361,6 +492,9 @@ class Handler(BaseHTTPRequestHandler):
                         title = os.path.splitext(os.path.basename(source))[0]
                 with STATE_LOCK:
                     previous = APP_STATE.get("source")
+                if source != previous:
+                    cancel_current_job("检测到新视频，正在取消旧任务")
+                with STATE_LOCK:
                     APP_STATE["source"] = source
                     APP_STATE["title"] = title
                     if source != previous:

@@ -35,9 +35,9 @@
             <i data-lucide="folder-open" aria-hidden="true"></i>
             打开视频
           </button>
-          <button id="process-video" class="primary-button" type="button">
-            <i data-lucide="sparkles" aria-hidden="true"></i>
-            边看边生成
+          <button id="process-video" class="primary-button" type="button" hidden>
+            <i data-lucide="refresh-cw" aria-hidden="true"></i>
+            重新生成
           </button>
         </header>
 
@@ -102,7 +102,7 @@
           <div class="note-empty">
             <span class="empty-icon"><i data-lucide="notebook-pen" aria-hidden="true"></i></span>
             <strong>还没有课程笔记</strong>
-            <p>选择视频后点击“边看边生成”，课程结构和精炼讲义会显示在这里。</p>
+            <p>打开视频后会自动生成课程结构、时间戳和精炼讲义。</p>
           </div>
         </div>
 
@@ -216,6 +216,7 @@
               <label>
                 <span>云端 Base URL</span>
                 <input id="asr-cloud-base-url" type="url" placeholder="https://api.siliconflow.cn/v1">
+                <span class="field-note">可填写 API 根地址，也可直接填写完整转写接口地址</span>
               </label>
               <label>
                 <span>云端模型</span>
@@ -263,6 +264,7 @@
         </span>
         <i data-lucide="chevron-right" aria-hidden="true"></i>
       </button>
+      <input id="local-video-input" type="file" accept="video/*,.mkv,.avi,.flv,.wmv,.ts,.mts" hidden>
       <div class="dialog-divider"><span>或者使用视频链接</span></div>
       <label class="url-field">
         <span>视频 URL</span>

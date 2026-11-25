@@ -41,6 +41,64 @@ py -3.11 -m venv .venv
 
 Ollama 示例：Base URL 填写 `http://127.0.0.1:11434/v1`，模型填写已下载的视觉模型名，API Key 留空。
 
+## 本地 Whisper API
+
+项目附带一个独立的 Faster Whisper API，可用于本机其他程序，也可以作为当前项目的云端转写服务使用。
+
+```powershell
+.\start-whisper-api.bat
+```
+
+服务默认监听 `http://127.0.0.1:9000`，首次转写时加载模型，优先使用 NVIDIA CUDA，失败后自动回退 CPU。
+
+```powershell
+curl.exe http://127.0.0.1:9000/v1/audio/transcriptions ^
+  -H "Authorization: Bearer local" ^
+  -F "file=@lecture.mp4" ^
+  -F "model=small" ^
+  -F "language=zh" ^
+  -F "response_format=verbose_json"
+```
+
+接口兼容常用的 OpenAI 转写字段：
+
+- `POST /v1/audio/transcriptions`
+- `GET /v1/models`
+- `GET /health`
+- `response_format` 支持 `json`、`text`、`verbose_json`、`srt`、`vtt`
+
+在当前项目中调用时，把语音转写切换为“云端转写”：
+
+- Base URL：`http://127.0.0.1:9000/v1`
+- API Key：`local`
+- 模型：`small`
+
+这个 API 默认只允许本机访问。如果要给局域网或公网使用，需要显式修改 `--host`，并设置自己的 API Key。
+
+### 让服务器调用本机显卡
+
+如果网站部署在远程服务器，而 Whisper 运行在本机，可以使用 SSH 反向隧道：
+
+```powershell
+.\start-remote-whisper-tunnel.bat
+```
+
+脚本会把服务器上的 `127.0.0.1:19000` 转发到本机 `127.0.0.1:9000`，并且不会把端口开放到公网。然后在服务器上的项目里填写：
+
+- Base URL：`http://127.0.0.1:19000/v1`
+- API Key：`local`
+- 模型：`small`
+
+运行期间必须保持本机联网、`start-remote-whisper-tunnel.bat` 窗口开启。电脑休眠、断网或隧道退出后，服务器会暂时无法转写。
+
+脚本默认使用：
+
+- 服务器：`47.116.188.95`
+- SSH Key：`%USERPROFILE%\.ssh\openfic_deploy_ed25519`
+- 远程端口：`19000`
+
+可以通过环境变量 `JIJI_SERVER_HOST`、`JIJI_SERVER_USER`、`JIJI_SSH_KEY`、`JIJI_REMOTE_PORT` 覆盖。
+
 ## 输出
 
 每次任务的输出位于 `output/<任务目录>/`，包括讲义、转写文本、章节时间戳、转写片段、关键帧及画面分析结果。
