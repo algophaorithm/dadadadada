@@ -26,5 +26,8 @@
     "video_playback": "tag"
   },
   "chunk_minutes": 10,
-  "live_chunk_seconds": 120
+  "live_chunk_seconds": 120,
+  "handout": {
+    "self_test": false
+  }
 }

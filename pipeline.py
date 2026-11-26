@@ -80,6 +80,9 @@ DEFAULT_CONFIG = {
     },
     "chunk_minutes": 10,
     "live_chunk_seconds": 120,
+    "handout": {
+        "self_test": False,
+    },
 }
 
 OUTLINE_SYSTEM_PROMPT = (
@@ -2060,7 +2063,8 @@ def _assemble_semantic_notes(
         lines.extend(f"- {point}" for point in key_points)
         lines.append("")
 
-    lines.extend(["## 自测题", "", self_tests.strip(), ""])
+    if self_tests.strip():
+        lines.extend(["## 自测题", "", self_tests.strip(), ""])
     return "\n".join(lines).strip()
 
 
@@ -2108,7 +2112,9 @@ def generate_notes(
                         )
                         chapter_bodies[index] = _fallback_chapter_body(chapter)
                     log(f"已完成章节 {index + 1}/{len(chapters)}")
-            self_tests = _generate_self_tests(outline, config, log)
+            self_tests = ""
+            if (config.get("handout") or {}).get("self_test", False):
+                self_tests = _generate_self_tests(outline, config, log)
             markdown = _assemble_semantic_notes(
                 title,
                 outline,
