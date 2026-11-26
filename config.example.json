@@ -22,7 +22,8 @@
   "vision": {
     "enabled": true,
     "sample_interval": 90,
-    "max_frames": 24
+    "max_frames": 24,
+    "video_playback": "tag"
   },
   "chunk_minutes": 10,
   "live_chunk_seconds": 120
