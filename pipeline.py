@@ -2077,6 +2077,7 @@ def generate_notes(
     outline: dict,
     config: dict,
     log: Callable[[str], None],
+    include_self_test: bool = False,
 ) -> str:
     if not has_model_config(config):
         log("未配置可用模型，使用课程大纲整理笔记")
@@ -2113,7 +2114,7 @@ def generate_notes(
                         chapter_bodies[index] = _fallback_chapter_body(chapter)
                     log(f"已完成章节 {index + 1}/{len(chapters)}")
             self_tests = ""
-            if (config.get("handout") or {}).get("self_test", False):
+            if include_self_test:
                 self_tests = _generate_self_tests(outline, config, log)
             markdown = _assemble_semantic_notes(
                 title,
@@ -2379,6 +2380,9 @@ def process_video(
         outline,
         config["llm"],
         log,
+        include_self_test=bool(
+            (config.get("handout") or {}).get("self_test", False)
+        ),
     )
     _raise_if_cancelled(cancel_event)
     progress(90, "讲义已生成")
