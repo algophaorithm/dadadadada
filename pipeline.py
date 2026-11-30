@@ -300,12 +300,9 @@ def unified_vision_config(config: dict | None = None) -> dict:
     config = config or load_config()
     vision = dict(config.get("vision") or {})
     llm = config.get("llm") or {}
-    # vision 段可单独指定 base_url/model/api_key；留空则回退到统一 llm 配置
-    for key in ("base_url", "model", "api_key"):
-        value = str(vision.get(key) or "").strip()
-        if not value:
-            value = str(llm.get(key) or "")
-        vision[key] = value
+    vision["base_url"] = llm.get("base_url", "")
+    vision["model"] = llm.get("model", "")
+    vision["api_key"] = llm.get("api_key", "")
     return vision
 
 
