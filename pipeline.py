@@ -313,64 +313,6 @@ def _decode(data: bytes) -> str:
         return data.decode("gbk", "replace")
 
 
-PLAYBACK_TAG = "【播放视频】"
-
-
-def _video_playback_policy() -> str:
-    """播放视频片段的处理策略：tag=标注辅助信息，focus=作为重要内容整理，skip=忽略。"""
-    try:
-        vision = load_config().get("vision") or {}
-        policy = str(vision.get("video_playback") or "tag").strip().lower()
-    except Exception:
-        policy = "tag"
-    return policy if policy in ("tag", "focus", "skip") else "tag"
-
-
-def is_playback_frame(frame: dict) -> bool:
-    return str(frame.get("description") or "").strip().startswith(PLAYBACK_TAG)
-
-
-def build_video_segments(frames: list[dict], sample_interval: int) -> list[dict]:
-    """把连续标注为【播放视频】的关键帧合并成课堂播放片段。"""
-    half = max(sample_interval, 60) / 2
-    bridge = max(sample_interval, 60) * 2
-    merged: list[dict] = []
-    for frame in frames:
-        if not is_playback_frame(frame):
-            continue
-        time = float(frame.get("time") or 0)
-        summary = str(frame.get("description") or "").strip()
-        summary = summary[len(PLAYBACK_TAG):].strip() or "视频片段"
-        if merged and time - merged[-1]["end"] <= bridge:
-            last = merged[-1]
-            last["end"] = max(last["end"], time + half)
-            last["frame_count"] += 1
-            if len(last["summaries"]) < 3:
-                last["summaries"].append(summary)
-        else:
-            merged.append(
-                {
-                    "start": time,
-                    "end": time + half,
-                    "frame_count": 1,
-                    "summaries": [summary],
-                }
-            )
-    segments = []
-    for item in merged:
-        segments.append(
-            {
-                "start": item["start"],
-                "end": item["end"],
-                "timestamp": fmt_ts(item["start"]),
-                "end_timestamp": fmt_ts(item["end"]),
-                "frame_count": item["frame_count"],
-                "summary": "；".join(item["summaries"])[:400],
-            }
-        )
-    return segments
-
-
 def probe_duration(video_path: str) -> float:
     result = subprocess.run(
         [ffmpeg_exe(), "-hide_banner", "-i", video_path],
@@ -1780,22 +1722,6 @@ def _chapter_material(
         description = str(frame.get("description") or "").strip()
         if description and start <= offset < end:
             entries.append(f"[{fmt_ts(offset)}] 画面：{description}")
-    playback = [
-        frame
-        for frame in frames
-        if is_playback_frame(frame) and start <= float(frame.get("time") or 0) < end
-    ]
-    if playback:
-        if _video_playback_policy() == "focus":
-            entries.append(
-                "提示：本段时间内老师播放了视频/动画片段（画面已标注【播放视频】），"
-                "其内容是本课的重要教学素材，请把其中的关键信息整理进讲义正文。"
-            )
-        else:
-            entries.append(
-                "提示：本段时间内老师播放了视频/动画片段（画面已标注【播放视频】），"
-                "请在讲义中注明播放时间段并简要概括其内容，作为辅助信息整理。"
-            )
     return "\n".join(entries)
 
 
@@ -2352,26 +2278,6 @@ def process_video(
     progress(76, "画面分析完成")
 
     _raise_if_cancelled(cancel_event)
-    sample_interval = int(config["vision"].get("sample_interval", 90))
-    video_segments = build_video_segments(frames, sample_interval)
-    if video_segments:
-        with open(
-            os.path.join(workdir, "video_segments.json"), "w", encoding="utf-8"
-        ) as handle:
-            json.dump(video_segments, handle, ensure_ascii=False, indent=2)
-        log(
-            "检测到 %d 个课堂播放视频片段：%s"
-            % (
-                len(video_segments),
-                "、".join(seg["timestamp"] for seg in video_segments),
-            )
-        )
-        if _video_playback_policy() == "skip":
-            frames = [
-                frame for frame in frames if not is_playback_frame(frame)
-            ]
-            log("video_playback=skip：播放视频片段不进入讲义")
-
     handout_path = generate_notes(
         workdir,
         title,
@@ -2429,9 +2335,6 @@ def timeline_payload(workdir: str | None) -> dict:
                 "course_title": semantic.get("course_title", ""),
                 "course_topic": semantic.get("course_topic", ""),
                 "segments": chapters,
-                "video_segments": load_workdir_json(
-                    workdir, "video_segments.json", []
-                ),
             }
     return {"mode": "pending", "segments": []}
 
