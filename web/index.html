@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>济济一讲</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
@@ -17,9 +18,15 @@
         <strong>济济一讲</strong>
         <span id="titlebar-file">本地录播课学习工作台</span>
       </div>
-      <div class="app-status">
-        <span class="status-dot" aria-hidden="true"></span>
-        <span>本地工作区</span>
+      <div class="titlebar-actions">
+        <button id="open-feedback" class="text-button feedback-button" type="button">
+          <i data-lucide="send" aria-hidden="true"></i>
+          <span>反馈有奖</span>
+        </button>
+        <div class="app-status">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span>匿名工作区</span>
+        </div>
       </div>
     </header>
 
@@ -88,13 +95,18 @@
         </div>
       </section>
 
-      <section class="panel notes-panel" aria-labelledby="notes-heading">
+      <section class="panel notes-panel" aria-labelledby="notes-heading" data-drop-hint="松开即可上传学习资料或图片">
         <header class="panel-head">
           <h2 id="notes-heading">笔记预览与提问</h2>
           <span id="note-status" class="head-meta">等待生成</span>
+          <button id="open-materials" class="text-button material-button" type="button" aria-haspopup="dialog">
+            <i data-lucide="paperclip" aria-hidden="true"></i>
+            <span>学习资料</span>
+            <span id="material-count" class="material-count" hidden>0</span>
+          </button>
           <button id="open-pdf" class="text-button" type="button" disabled>
             <i data-lucide="file-text" aria-hidden="true"></i>
-            打开 PDF
+            下载 PDF
           </button>
         </header>
 
@@ -117,7 +129,7 @@
           </div>
           <div id="answer" class="answer" aria-live="polite">
             <span class="answer-mark" aria-hidden="true">AI</span>
-            <p>回答会结合当前时间戳附近的转写和画面内容。</p>
+            <p>回答会结合当前时间戳附近的转写、画面内容和学习资料；可直接拖入 PDF、课件或图片上传。</p>
           </div>
         </form>
       </section>
@@ -130,7 +142,7 @@
           </div>
           <span id="api-status" class="api-status">
             <span class="status-dot" aria-hidden="true"></span>
-            统一模型
+            云端模型
           </span>
           <button id="api-toggle" class="api-toggle" type="button" aria-expanded="false" aria-controls="api-content" aria-label="展开 API 配置">
             <span id="api-toggle-label">展开</span>
@@ -141,10 +153,18 @@
         <div id="api-content" class="api-content" hidden>
           <div class="api-section">
             <div class="api-section-head">
-              <strong>统一模型 API</strong>
+              <strong>云端模型 API</strong>
               <span>文本和图片共用同一套配置</span>
             </div>
             <div class="api-grid api-grid-text">
+              <label id="llm-mode-field" class="field-wide">
+                <span>模型来源</span>
+                <select id="llm-mode">
+                  <option value="platform">平台模型（默认）</option>
+                  <option value="custom">使用自己的模型</option>
+                </select>
+                <small id="llm-source-note" class="field-note">使用管理员配置的平台模型，API Key 不会显示</small>
+              </label>
               <label>
                 <span>服务商</span>
                 <select id="llm-provider">
@@ -155,7 +175,7 @@
               <div class="model-field">
                 <label for="llm-model"><span>模型</span></label>
                 <div class="model-input-wrap">
-                  <input id="llm-model" type="text" placeholder="deepseek-chat 或 qwen3-vl:4b" autocomplete="off" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="llm-model-menu" aria-describedby="model-detect-state">
+                  <input id="llm-model" type="text" placeholder="例如 gpt-4o-mini 或 deepseek-chat" autocomplete="off" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="llm-model-menu" aria-describedby="model-detect-state">
                   <button id="model-menu-toggle" class="model-menu-toggle" type="button" aria-label="展开可用模型列表" aria-expanded="false" aria-controls="llm-model-menu">
                     <i data-lucide="chevron-down" aria-hidden="true"></i>
                   </button>
@@ -193,7 +213,7 @@
               <span>分析关键画面</span>
             </label>
             <div class="api-actions">
-              <span id="vision-state" class="field-note">使用统一模型识别关键画面</span>
+              <span id="vision-state" class="field-note">使用云端模型识别关键画面</span>
             </div>
             <p class="api-hint">
               关闭后只使用音频转写；开启但模型不支持图片时，会自动跳过画面分析。
@@ -203,8 +223,16 @@
           <div class="api-section api-section-asr">
             <div class="api-section-head">
               <strong>语音转写</strong>
-              <span>默认使用项目自带 Whisper</span>
+              <span id="asr-section-note">默认使用平台语音模型</span>
             </div>
+            <label id="asr-mode-field" class="asr-field">
+              <span>模型来源</span>
+              <select id="asr-mode">
+                <option value="platform">平台模型（默认）</option>
+                <option value="custom">使用自己的模型</option>
+              </select>
+              <span id="asr-source-note" class="field-note">使用管理员配置的语音模型</span>
+            </label>
             <label class="asr-field">
               <span>转写引擎</span>
               <select id="asr-engine">
@@ -231,11 +259,7 @@
           </div>
 
           <div class="api-footer">
-            <span id="config-message" class="field-note">配置只保存在本机</span>
-            <button id="open-output" class="secondary-button" type="button">
-              <i data-lucide="folder-open" aria-hidden="true"></i>
-              输出文件夹
-            </button>
+            <span id="config-message" class="field-note">配置只保存在当前匿名工作区</span>
             <button id="save-config" class="primary-button" type="button">保存配置</button>
           </div>
         </div>
@@ -245,8 +269,97 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
+  <dialog id="feedback-dialog" class="source-dialog feedback-dialog">
+    <form id="feedback-form" class="dialog-card feedback-form" novalidate>
+      <header>
+        <div>
+          <h2>提交反馈</h2>
+          <p>可以写下问题、建议，也可以直接粘贴截图。</p>
+        </div>
+        <button id="close-feedback" class="icon-button" type="button" aria-label="关闭">
+          <i data-lucide="x" aria-hidden="true"></i>
+        </button>
+      </header>
+
+      <div class="feedback-reward">
+        <span class="feedback-reward-mark">奖励</span>
+        <div>
+          <strong>有价值的反馈会获得小奖励</strong>
+          <p>请留下可联系的 QQ，方便在反馈被采用后联系你。</p>
+        </div>
+      </div>
+
+      <label class="feedback-field">
+        <span>QQ 号</span>
+        <input id="feedback-qq" type="text" inputmode="numeric" pattern="[1-9][0-9]{4,11}" maxlength="12" placeholder="用于反馈被采用后联系你" autocomplete="off">
+      </label>
+
+      <label class="feedback-field">
+        <span>反馈内容</span>
+        <textarea id="feedback-content" maxlength="5000" placeholder="例如：时间戳不准、某个按钮不好用、希望增加什么功能……"></textarea>
+        <small id="feedback-content-count" class="field-note">0 / 5000</small>
+      </label>
+
+      <div class="feedback-images">
+        <div class="feedback-images-head">
+          <span>图片或截图</span>
+          <small>最多 6 张，单张不超过 5 MB，也可以直接粘贴截图</small>
+        </div>
+        <div id="feedback-image-list" class="feedback-image-list" hidden></div>
+        <button id="feedback-image-picker" class="secondary-button" type="button">
+          <i data-lucide="folder-open" aria-hidden="true"></i>
+          添加图片
+        </button>
+        <input id="feedback-image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+      </div>
+
+      <p id="feedback-message" class="feedback-message" role="status" aria-live="polite"></p>
+      <footer>
+        <button id="cancel-feedback" class="secondary-button" type="button">取消</button>
+        <button id="submit-feedback" class="primary-button" type="submit">
+          <i data-lucide="send" aria-hidden="true"></i>
+          提交反馈
+        </button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="materials-dialog" class="source-dialog materials-dialog">
+    <div class="dialog-card materials-card" data-drop-hint="松开即可上传学习资料或图片">
+      <header>
+        <div>
+          <h2>学习资料</h2>
+          <p>上传或直接拖入讲义、课件、截图等材料，让笔记和提问更贴近课程内容。</p>
+        </div>
+        <button id="close-materials" class="icon-button" type="button" aria-label="关闭">
+          <i data-lucide="x" aria-hidden="true"></i>
+        </button>
+      </header>
+
+      <div class="materials-picker-row">
+        <button id="material-picker" class="secondary-button" type="button">
+          <i data-lucide="folder-open" aria-hidden="true"></i>
+          添加资料
+        </button>
+        <input id="material-input" type="file" accept=".pdf,.pptx,.docx,.txt,.md,.png,.jpg,.jpeg,.webp,.bmp" multiple hidden>
+        <small>支持 PDF、PPTX、DOCX、TXT、Markdown 及 PNG/JPG/WEBP/BMP 图片（支持直接拖拽，扫描版 PDF 与图片自动 OCR）</small>
+      </div>
+
+      <div id="materials-progress" class="materials-progress" hidden>
+        <div class="materials-progress-track" aria-hidden="true"><span></span></div>
+        <small id="materials-progress-label">正在上传资料…</small>
+      </div>
+      <p id="materials-message" class="materials-message" role="status" aria-live="polite"></p>
+      <div id="materials-list" class="materials-list"></div>
+
+      <footer>
+        <button id="close-materials-footer" class="secondary-button" type="button">关闭</button>
+      </footer>
+    </div>
+  </dialog>
+
   <dialog id="source-dialog" class="source-dialog">
-    <form method="dialog" class="dialog-card">
+    <form method="dialog" class="dialog-card" data-drop-hint="松开即可导入本地视频">
       <header>
         <div>
           <h2>打开课程视频</h2>

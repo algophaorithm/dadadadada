@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import subprocess
@@ -12,20 +13,28 @@ from typing import Callable
 from pipeline import _decode, chat_completion_url, ffmpeg_exe
 
 
-def _scene_times(video_path: str) -> list[float]:
+def _scene_times(
+    video_path: str,
+    scan_fps: float = 1.0,
+    threshold: float = 0.18,
+) -> list[float]:
     command = [
         ffmpeg_exe(),
         "-hide_banner",
         "-i",
         video_path,
         "-filter:v",
-        r"select=gt(scene\,0.35),showinfo",
+        f"fps={max(0.1, float(scan_fps))},"
+        "scale=320:-2,"
+        f"select=gt(scene\\,{max(0.01, float(threshold))}),showinfo",
         "-an",
         "-f",
         "null",
         "-",
     ]
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode != 0:
+        raise RuntimeError("FFmpeg 画面变化检测失败")
     text = _decode(result.stderr)
     times = []
     for match in re.finditer(r"pts_time:(\d+(?:\.\d+)?)", text):
@@ -35,12 +44,12 @@ def _scene_times(video_path: str) -> list[float]:
     return times
 
 
-def _sample_times(
-    video_path: str, duration: float, interval: int, max_frames: int
+def _fixed_sample_times(
+    duration: float,
+    interval: int,
+    max_frames: int,
 ) -> list[float]:
-    # A full scene-detection pass decodes the entire video and can dominate
-    # processing time for long lectures. Fixed sampling is sufficient there.
-    times = _scene_times(video_path) if duration <= 300 else []
+    times = []
     if duration > 0:
         times.extend(
             float(value)
@@ -55,6 +64,163 @@ def _sample_times(
         step = len(times) / float(max_frames)
         times = [times[min(len(times) - 1, int(index * step))] for index in range(max_frames)]
     return times
+
+
+def _chapter_start_times(
+    chapters: list[dict] | None,
+    anchor_offset: float = 5.0,
+) -> list[float]:
+    starts = []
+    offset = max(0.0, float(anchor_offset))
+    for chapter in chapters or []:
+        if not isinstance(chapter, dict):
+            continue
+        raw_value = next(
+            (
+                chapter.get(key)
+                for key in ("offset", "start", "start_seconds", "start_time", "time")
+                if chapter.get(key) not in (None, "")
+            ),
+            None,
+        )
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            starts.append(max(0.0, value) + offset)
+    return sorted({round(value, 2) for value in starts})
+
+
+def _evenly_select(values: list[float], limit: int) -> list[float]:
+    if limit <= 0 or not values:
+        return []
+    if len(values) <= limit:
+        return list(values)
+    step = len(values) / float(limit)
+    return [
+        values[min(len(values) - 1, int((index + 0.5) * step))]
+        for index in range(limit)
+    ]
+
+
+def _hybrid_sample_times(
+    duration: float,
+    max_frames: int,
+    scene_times: list[float],
+    chapters: list[dict] | None,
+    settle_seconds: float,
+    fallback_interval: float,
+    scene_min_gap: float,
+    chapter_anchor_offset: float,
+) -> list[float]:
+    if duration <= 0:
+        return [1.0]
+
+    limit = max(1, int(max_frames))
+    settle = max(0.0, float(settle_seconds))
+    fallback = max(30.0, float(fallback_interval))
+    min_gap = max(0.0, float(scene_min_gap))
+    end = max(1.0, float(duration) - 0.5)
+
+    def clamp(value: float) -> float:
+        return round(min(end, max(1.0, value)), 2)
+
+    def far_enough(value: float, selected: list[float]) -> bool:
+        return not min_gap or all(abs(value - item) >= min_gap for item in selected)
+
+    anchors = [
+        clamp(value)
+        for value in _chapter_start_times(
+            chapters,
+            anchor_offset=chapter_anchor_offset,
+        )
+        if value <= end
+    ]
+    anchors = sorted(set(anchors))
+    selected = _evenly_select(anchors, limit)
+
+    remaining = limit - len(selected)
+    if remaining <= 0:
+        return sorted(selected)
+
+    scene_candidates = sorted(
+        {
+            clamp(float(value) + settle)
+            for value in scene_times
+            if math.isfinite(float(value))
+        }
+    )
+    scene_candidates = [
+        value
+        for value in scene_candidates
+        if far_enough(value, selected)
+    ]
+    scene_quota = min(
+        remaining,
+        max(1, int(math.ceil(remaining * 0.65))) if scene_candidates else 0,
+    )
+    selected.extend(_evenly_select(scene_candidates, scene_quota))
+    selected = sorted(set(selected))
+
+    remaining = limit - len(selected)
+    fallback_candidates = [
+        clamp(float(value))
+        for value in range(int(fallback), int(duration), int(fallback))
+    ]
+    if not selected:
+        fallback_candidates.insert(0, 1.0)
+    for value in fallback_candidates:
+        if len(selected) >= limit:
+            break
+        if far_enough(value, selected):
+            selected.append(value)
+
+    return sorted(set(selected))
+
+
+def _sample_times(
+    video_path: str,
+    duration: float,
+    interval: int,
+    max_frames: int,
+    config: dict | None = None,
+    chapters: list[dict] | None = None,
+    log: Callable[[str], None] | None = None,
+) -> list[float]:
+    settings = config or {}
+    sampling_mode = str(settings.get("sampling_mode") or "hybrid").lower()
+    if sampling_mode == "fixed":
+        return _fixed_sample_times(duration, interval, max_frames)
+
+    scan_fps = float(settings.get("scan_fps", settings.get("scene_scan_fps", 1)))
+    threshold = float(settings.get("scene_threshold", 0.18))
+    settle_seconds = float(settings.get("settle_seconds", 2))
+    scene_min_gap = float(settings.get("scene_min_gap", 10))
+    fallback_interval = float(settings.get("fallback_interval", 480))
+    chapter_anchor_offset = float(settings.get("chapter_anchor_offset", 5))
+    try:
+        scenes = _scene_times(video_path, scan_fps=scan_fps, threshold=threshold)
+    except Exception as exc:
+        if log:
+            log(f"画面变化检测不可用，改用固定间隔采样：{exc}")
+        return _fixed_sample_times(duration, interval, max_frames)
+
+    if log:
+        log(
+            "画面采样：检测到 %d 个变化点，按场景变化、章节起点和兜底间隔选帧"
+            % len(scenes)
+        )
+    return _hybrid_sample_times(
+        duration,
+        max_frames,
+        scenes,
+        chapters,
+        settle_seconds,
+        fallback_interval,
+        scene_min_gap,
+        chapter_anchor_offset,
+    )
 
 
 def _extract_frame(video_path: str, output_path: str, timestamp: float) -> bool:
@@ -91,7 +257,7 @@ def _describe_frame(config: dict, frame_path: str, timestamp: str) -> str:
         chat_completion_url(config.get("base_url", "")),
         headers=headers,
         json={
-            "model": config.get("model", "qwen3-vl:4b"),
+            "model": config.get("model", "gpt-4o-mini"),
             "temperature": 0.1,
             "max_tokens": 280,
             "messages": [
@@ -180,6 +346,7 @@ def analyze_video_frames(
     duration: float,
     progress: Callable[[float, str], None],
     log: Callable[[str], None],
+    chapters: list[dict] | None = None,
 ) -> list[dict]:
     base_url = str(config.get("base_url") or "").rstrip("/")
     if not base_url:
@@ -190,6 +357,9 @@ def analyze_video_frames(
         duration,
         int(config.get("sample_interval", 90)),
         int(config.get("max_frames", 24)),
+        config=config,
+        chapters=chapters,
+        log=log,
     )
     frames_dir = os.path.join(workdir, "frames")
     os.makedirs(frames_dir, exist_ok=True)

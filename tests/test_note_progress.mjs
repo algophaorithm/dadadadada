@@ -1,14 +1,19 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const webRoot = path.join(projectRoot, "web");
-const python = path.join(projectRoot, "tools", "python311", "python.exe");
-const edge = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
-const port = 18766;
+const python =
+  process.env.JIJI_TEST_PYTHON ||
+  path.join(projectRoot, "tools", "python311", "python.exe");
+const edge =
+  process.env.JIJI_TEST_EDGE ||
+  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+const port = Number(process.env.JIJI_TEST_PORT || 18766);
 const baseUrl = `http://127.0.0.1:${port}/`;
 
 const server = spawn(
@@ -29,8 +34,15 @@ async function waitForServer() {
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
     try {
-      const response = await fetch(baseUrl);
-      if (response.ok) return;
+      await new Promise((resolve, reject) => {
+        const request = http.get(baseUrl, (response) => {
+          response.resume();
+          response.on("end", resolve);
+        });
+        request.on("error", reject);
+        request.setTimeout(1000, () => request.destroy(new Error("timeout")));
+      });
+      return;
     } catch {
       // Retry while the local static server starts.
     }

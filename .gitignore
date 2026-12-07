@@ -8,6 +8,8 @@ node_modules/
 
 runtime/
 tools/
+data/
+uploads/
 output/
 artifacts/
 讲义输出/

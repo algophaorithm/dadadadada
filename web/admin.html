@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="robots" content="noindex,nofollow">
+  <title>反馈管理 · 济济一讲</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/admin.css">
+</head>
+<body>
+  <header class="admin-header">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">济</span>
+      <div>
+        <strong>反馈管理</strong>
+        <span>济济一讲管理员后台</span>
+      </div>
+    </div>
+    <div class="header-actions">
+      <span id="auth-state" class="auth-state">正在检查权限</span>
+      <button id="refresh-feedback" class="button secondary" type="button" hidden>刷新</button>
+      <button id="logout" class="button secondary" type="button" hidden>退出</button>
+    </div>
+  </header>
+
+  <main class="admin-main">
+    <section id="login-panel" class="login-panel" hidden>
+      <div class="login-copy">
+        <span class="eyebrow">管理员验证</span>
+        <h1>进入反馈后台</h1>
+        <p id="login-hint">请输入服务器环境变量中配置的管理员令牌。</p>
+      </div>
+      <form id="login-form" class="login-form">
+        <label for="admin-token">管理员令牌</label>
+        <div class="login-row">
+          <input id="admin-token" type="password" autocomplete="current-password" placeholder="JIJI_ADMIN_TOKEN">
+          <button id="login-button" class="button primary" type="submit">进入后台</button>
+        </div>
+        <p id="login-message" class="form-message" role="status" aria-live="polite"></p>
+      </form>
+    </section>
+
+    <section id="dashboard" hidden>
+      <div class="summary-head">
+        <div>
+          <span class="eyebrow">反馈列表</span>
+          <h1>用户反馈</h1>
+        </div>
+        <span id="last-refreshed" class="last-refreshed"></span>
+      </div>
+
+      <div class="stats" aria-label="反馈统计">
+        <button class="stat-card is-active" type="button" data-filter="">
+          <span>全部</span>
+          <strong id="count-all">0</strong>
+        </button>
+        <button class="stat-card" type="button" data-filter="new">
+          <span>待处理</span>
+          <strong id="count-new">0</strong>
+        </button>
+        <button class="stat-card" type="button" data-filter="processed">
+          <span>已处理</span>
+          <strong id="count-processed">0</strong>
+        </button>
+        <button class="stat-card" type="button" data-filter="rewarded">
+          <span>已奖励</span>
+          <strong id="count-rewarded">0</strong>
+        </button>
+      </div>
+
+      <div id="feedback-list" class="feedback-list" aria-live="polite"></div>
+      <div id="empty-state" class="empty-state" hidden>
+        <strong>这里还没有反馈</strong>
+        <p>用户提交反馈后，会按时间显示在这里。</p>
+      </div>
+    </section>
+  </main>
+
+  <div id="admin-toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/assets/admin.js"></script>
+</body>
+</html>

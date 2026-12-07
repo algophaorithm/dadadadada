@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 import glob
 import json
+import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import threading
@@ -75,7 +77,14 @@ DEFAULT_CONFIG = {
     },
     "vision": {
         "enabled": True,
+        "sampling_mode": "hybrid",
         "sample_interval": 90,
+        "scan_fps": 1,
+        "scene_threshold": 0.18,
+        "settle_seconds": 2,
+        "scene_min_gap": 10,
+        "chapter_anchor_offset": 5,
+        "fallback_interval": 480,
         "max_frames": 24,
     },
     "chunk_minutes": 10,
@@ -87,7 +96,8 @@ DEFAULT_CONFIG = {
 
 OUTLINE_SYSTEM_PROMPT = (
     "你是课程内容架构师。你的任务不是逐句摘要，而是先判断这节课究竟在讲什么，"
-    "识别知识主线、内容边界和自然章节。必须只依据提供的课堂转写，不得编造。"
+    "识别知识主线、内容边界和自然章节。课堂转写决定视频中实际讲授的顺序，"
+    "用户上传的学习资料只能用于校准概念、术语和知识结构；不得编造课堂中没有的内容。"
 )
 
 OUTLINE_SINGLE_PROMPT = (
@@ -110,7 +120,8 @@ OUTLINE_SINGLE_PROMPT = (
     "4. 忽略寒暄、口头禅、重复提醒和无信息过渡；\n"
     "5. start_seconds 必须直接取自转写中某条内容的 [mm:ss] 并换算为秒，"
     "不要把边界改成整分钟；第一段通常为 0，章节按时间递增；\n"
-    "6. 标题要具体，例如“指数函数与自然指数 e”，不要用“课程内容”“第一部分”等空泛标题。\n\n"
+    "6. 标题要具体，例如“指数函数与自然指数 e”，不要用“课程内容”“第一部分”等空泛标题；\n"
+    "7. 若提供了学习资料，可参考其中的术语、章节结构和重点，但时间戳必须来自课堂转写。\n\n"
 )
 
 OUTLINE_MAP_PROMPT = (
@@ -130,7 +141,8 @@ NOTES_SYSTEM_PROMPT = (
     "你是一位严谨的大学课程编辑。先依据全局大纲理解课程，再把课堂口语转写成"
     "可直接复习的结构化讲义。讲义应重组知识，而不是逐句复述转写。"
     "讲义的主体必须是可直接复习的核心知识；背景介绍、常识铺垫和话题引入"
-    "只做最简交代，不得展开。"
+    "只做最简交代，不得展开。用户上传的学习资料可用于补充定义、公式、术语和"
+    "知识结构，但不得用资料内容替换课堂实际讲授，也不得编造视频时间戳。"
 )
 
 CHAPTER_NOTES_PROMPT = (
@@ -142,7 +154,8 @@ CHAPTER_NOTES_PROMPT = (
     "5. 权重控制：本章内容以核心知识（定义、原理、方法、例题、结论）为主体；"
     "背景知识、常识铺垫和话题引入合计不超过本章篇幅的一成，一句话带过即可；\n"
     "6. 本章篇幅要足够复习，但避免重复其他章节和空泛套话；\n"
-    "7. 公式使用 Unicode 字符，不输出 LaTeX；只输出本章 Markdown 正文。\n\n"
+    "7. 公式使用 Unicode 字符，不输出 LaTeX；只输出本章 Markdown 正文；\n"
+    "8. 若提供了学习资料，只选取与本章直接相关的定义、公式和术语来补充课堂内容。\n\n"
 )
 
 SELF_TEST_PROMPT = (
@@ -165,9 +178,13 @@ def merge_dict(base: dict, override: dict) -> dict:
 def load_config() -> dict:
     config = {}
     if os.path.exists(CONFIG_PATH):
-        with open(CONFIG_PATH, "r", encoding="utf-8") as handle:
+        with open(CONFIG_PATH, "r", encoding="utf-8-sig") as handle:
             config = json.load(handle)
     merged = merge_dict(DEFAULT_CONFIG, config)
+    raw_vision = config.get("vision") if isinstance(config, dict) else None
+    if isinstance(raw_vision, dict) and "scene_scan_fps" in raw_vision:
+        if "scan_fps" not in raw_vision:
+            merged["vision"]["scan_fps"] = raw_vision["scene_scan_fps"]
     if not os.path.exists(CONFIG_PATH):
         save_config(merged)
     return merged
@@ -230,6 +247,21 @@ def update_config(payload: dict) -> dict:
     for key in ("sample_interval", "max_frames"):
         if key in vision:
             config["vision"][key] = int(vision[key])
+    for key in (
+        "scan_fps",
+        "scene_scan_fps",
+        "scene_threshold",
+        "settle_seconds",
+        "scene_min_gap",
+        "chapter_anchor_offset",
+        "fallback_interval",
+    ):
+        if key in vision:
+            config["vision"][key] = float(vision[key])
+    if "scene_scan_fps" in vision and "scan_fps" not in vision:
+        config["vision"]["scan_fps"] = float(vision["scene_scan_fps"])
+    if vision.get("sampling_mode") in {"hybrid", "fixed"}:
+        config["vision"]["sampling_mode"] = vision["sampling_mode"]
 
     return save_config(config)
 
@@ -316,10 +348,10 @@ def _decode(data: bytes) -> str:
 PLAYBACK_TAG = "【播放视频】"
 
 
-def _video_playback_policy() -> str:
+def _video_playback_policy(config: dict | None = None) -> str:
     """播放视频片段的处理策略：tag=标注辅助信息，focus=作为重要内容整理，skip=忽略。"""
     try:
-        vision = load_config().get("vision") or {}
+        vision = (config or load_config()).get("vision") or {}
         policy = str(vision.get("video_playback") or "tag").strip().lower()
     except Exception:
         policy = "tag"
@@ -332,26 +364,60 @@ def is_playback_frame(frame: dict) -> bool:
 
 def build_video_segments(frames: list[dict], sample_interval: int) -> list[dict]:
     """把连续标注为【播放视频】的关键帧合并成课堂播放片段。"""
-    half = max(sample_interval, 60) / 2
-    bridge = max(sample_interval, 60) * 2
-    merged: list[dict] = []
+    ordered_frames = []
     for frame in frames:
+        try:
+            time_value = float(frame.get("time") or 0)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if math.isfinite(time_value):
+            ordered_frames.append((time_value, frame))
+    ordered_frames.sort(key=lambda item: item[0])
+    gaps = [
+        current[0] - previous[0]
+        for previous, current in zip(ordered_frames, ordered_frames[1:])
+        if current[0] > previous[0]
+    ]
+    typical_gap = (
+        statistics.median(gaps)
+        if gaps
+        else max(float(sample_interval), 60.0)
+    )
+    typical_gap = max(10.0, min(float(typical_gap), 600.0))
+    bridge = max(15.0, min(typical_gap * 1.5, 300.0))
+    typical_pad = max(5.0, min(typical_gap / 2, 120.0))
+
+    def local_gap(index: int, direction: int) -> float:
+        current_time = ordered_frames[index][0]
+        neighbor_index = index + direction
+        if 0 <= neighbor_index < len(ordered_frames):
+            neighbor_time = ordered_frames[neighbor_index][0]
+            gap = abs(neighbor_time - current_time)
+            if gap > 0:
+                return gap
+        return typical_gap
+
+    merged: list[dict] = []
+    for index, (time, frame) in enumerate(ordered_frames):
         if not is_playback_frame(frame):
             continue
-        time = float(frame.get("time") or 0)
         summary = str(frame.get("description") or "").strip()
         summary = summary[len(PLAYBACK_TAG):].strip() or "视频片段"
-        if merged and time - merged[-1]["end"] <= bridge:
+        left_pad = max(5.0, min(local_gap(index, -1) / 2, typical_pad))
+        right_pad = max(5.0, min(local_gap(index, 1) / 2, typical_pad))
+        segment_start = max(0.0, time - left_pad)
+        segment_end = time + right_pad
+        if merged and segment_start - merged[-1]["end"] <= bridge:
             last = merged[-1]
-            last["end"] = max(last["end"], time + half)
+            last["end"] = max(last["end"], segment_end)
             last["frame_count"] += 1
             if len(last["summaries"]) < 3:
                 last["summaries"].append(summary)
         else:
             merged.append(
                 {
-                    "start": time,
-                    "end": time + half,
+                    "start": segment_start,
+                    "end": segment_end,
                     "frame_count": 1,
                     "summaries": [summary],
                 }
@@ -1319,6 +1385,56 @@ def _context_parts(
     return parts
 
 
+def _material_excerpt(
+    materials_text: str,
+    query: str = "",
+    max_chars: int = 10_000,
+) -> str:
+    """Select the most relevant uploaded-material excerpts for one prompt."""
+    text = str(materials_text or "").strip()
+    if not text:
+        return ""
+    limit = max(1000, int(max_chars))
+    if len(text) <= limit:
+        return text
+
+    chunks = [
+        chunk.strip()
+        for chunk in re.split(r"(?m)(?=^###\s+资料：)", text)
+        if chunk.strip()
+    ]
+    if not chunks:
+        return text[:limit].rstrip()
+
+    keywords = [
+        token.lower()
+        for token in re.split(r"[\s，。！？、；：,.!?;:（）()\[\]【】]+", query)
+        if len(token) >= 2
+    ]
+
+    def relevance(chunk: str) -> int:
+        lowered = chunk.lower()
+        return sum(lowered.count(keyword) for keyword in keywords)
+
+    indexed = list(enumerate(chunks))
+    if keywords:
+        indexed.sort(key=lambda item: (-relevance(item[1]), item[0]))
+
+    selected: list[tuple[int, str]] = []
+    used = 0
+    for index, chunk in indexed:
+        remaining = limit - used
+        if remaining <= 0:
+            break
+        piece = chunk if len(chunk) <= remaining else chunk[:remaining].rstrip()
+        if not piece:
+            continue
+        selected.append((index, piece))
+        used += len(piece) + 2
+    selected.sort(key=lambda item: item[0])
+    return "\n\n".join(piece for _, piece in selected).strip()
+
+
 def _json_object_from_text(text: str) -> dict:
     raw = str(text or "").strip()
     raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
@@ -1620,6 +1736,7 @@ def build_course_outline(
     frames: list[dict],
     config: dict,
     log: Callable[[str], None],
+    materials_text: str = "",
 ) -> dict:
     if not has_model_config(config):
         log("未配置模型，使用本地规则整理课程结构")
@@ -1635,13 +1752,29 @@ def build_course_outline(
         f"视频时长：{fmt_ts(duration)}\n"
         f"目标章节数：{target_min}-{limit}，绝对不要超过 {limit}。\n\n"
     )
+    material_block = ""
+    excerpt = _material_excerpt(
+        materials_text,
+        title + " " + " ".join(
+            str(segment.get("text") or "")[:80] for segment in transcript[:20]
+        ),
+        max_chars=12_000,
+    )
+    if excerpt:
+        material_block = (
+            "用户上传的学习资料（仅用于校准概念和知识结构，"
+            "不能作为视频时间戳来源）：\n"
+            + excerpt
+            + "\n\n"
+        )
+        log("已将学习资料加入课程主线分析")
     try:
         if len(parts) == 1:
             log("AI 正在理解课程主线并划分章节")
             raw = _outline_json_completion(
                 config,
                 OUTLINE_SYSTEM_PROMPT,
-                request_head + OUTLINE_SINGLE_PROMPT + parts[0],
+                request_head + material_block + OUTLINE_SINGLE_PROMPT + parts[0],
                 log,
             )
         else:
@@ -1651,7 +1784,7 @@ def build_course_outline(
                 candidate = _outline_json_completion(
                     config,
                     OUTLINE_SYSTEM_PROMPT,
-                    request_head + OUTLINE_MAP_PROMPT + part,
+                    request_head + material_block + OUTLINE_MAP_PROMPT + part,
                     log,
                 )
                 topic_candidates.append(json.dumps(candidate, ensure_ascii=False))
@@ -1660,6 +1793,7 @@ def build_course_outline(
                 config,
                 OUTLINE_SYSTEM_PROMPT,
                 request_head
+                + material_block
                 + OUTLINE_REDUCE_PROMPT
                 + "\n\n---\n\n".join(topic_candidates),
                 log,
@@ -1716,7 +1850,7 @@ def fallback_notes(
             "",
             (
                 f"当前为本地结构整理结果，共 {len(transcript)} 个转写片段、"
-                f"{len(frames)} 个画面描述。配置统一模型 API 后可生成更完整的精炼讲义。"
+                f"{len(frames)} 个画面描述。配置云端模型 API 后可生成更完整的精炼讲义。"
             ),
             "",
         ]
@@ -1765,6 +1899,7 @@ def _chapter_material(
     chapter: dict,
     transcript: list[dict],
     frames: list[dict],
+    config: dict | None = None,
 ) -> str:
     start = float(chapter.get("offset") or 0)
     end = float(chapter.get("end") or start)
@@ -1786,7 +1921,7 @@ def _chapter_material(
         if is_playback_frame(frame) and start <= float(frame.get("time") or 0) < end
     ]
     if playback:
-        if _video_playback_policy() == "focus":
+        if _video_playback_policy(config) == "focus":
             entries.append(
                 "提示：本段时间内老师播放了视频/动画片段（画面已标注【播放视频】），"
                 "其内容是本课的重要教学素材，请把其中的关键信息整理进讲义正文。"
@@ -1879,7 +2014,27 @@ def _generate_chapter_part(
     material: str,
     outline: dict,
     config: dict,
+    materials_text: str = "",
 ) -> str:
+    chapter_query = " ".join(
+        [
+            str(chapter.get("title") or ""),
+            str(chapter.get("summary") or ""),
+            " ".join(str(point) for point in chapter.get("key_points") or []),
+        ]
+    )
+    reference_material = _material_excerpt(
+        materials_text,
+        chapter_query,
+        max_chars=6_000,
+    )
+    reference_block = ""
+    if reference_material:
+        reference_block = (
+            "\n\n相关学习资料（用于补充术语、定义和公式，"
+            "不要据此编造课堂时间戳）：\n"
+            + reference_material
+        )
     context = (
         f"课程标题：{outline.get('course_title') or ''}\n"
         f"课程主线：{outline.get('course_topic') or outline.get('overview') or ''}\n"
@@ -1889,6 +2044,7 @@ def _generate_chapter_part(
         f"本章关键点：{json.dumps(chapter.get('key_points') or [], ensure_ascii=False)}\n\n"
         "本段课堂材料：\n"
         + material
+        + reference_block
     )
     last_body = ""
     for attempt in range(2):
@@ -1922,8 +2078,9 @@ def _generate_chapter_body(
     frames: list[dict],
     outline: dict,
     config: dict,
+    materials_text: str = "",
 ) -> str:
-    material = _chapter_material(chapter, transcript, frames)
+    material = _chapter_material(chapter, transcript, frames, config)
     if not material:
         return _fallback_chapter_body(chapter)
 
@@ -1931,7 +2088,13 @@ def _generate_chapter_body(
     end = float(chapter.get("end") or start)
     duration = end - start
     if duration <= 480:
-        return _generate_chapter_part(chapter, material, outline, config)
+        return _generate_chapter_part(
+            chapter,
+            material,
+            outline,
+            config,
+            materials_text=materials_text,
+        )
 
     part_seconds = 360.0
     part_bodies = []
@@ -1941,7 +2104,7 @@ def _generate_chapter_body(
         part_chapter = dict(chapter)
         part_chapter["offset"] = part_start
         part_chapter["end"] = part_end
-        part_material = _chapter_material(part_chapter, transcript, frames)
+        part_material = _chapter_material(part_chapter, transcript, frames, config)
         if part_material:
             try:
                 part_bodies.append(
@@ -1950,6 +2113,7 @@ def _generate_chapter_body(
                         part_material,
                         outline,
                         config,
+                        materials_text=materials_text,
                     )
                 )
             except Exception:
@@ -2079,6 +2243,7 @@ def generate_notes(
     config: dict,
     log: Callable[[str], None],
     include_self_test: bool = False,
+    materials_text: str = "",
 ) -> str:
     if not has_model_config(config):
         log("未配置可用模型，使用课程大纲整理笔记")
@@ -2100,6 +2265,7 @@ def generate_notes(
                         frames,
                         outline,
                         config,
+                        materials_text,
                     ): index
                     for index, chapter in enumerate(chapters)
                 }
@@ -2223,29 +2389,40 @@ def process_video(
     progress: Callable[[int, str], None],
     log: Callable[[str], None],
     *,
+    config: dict | None = None,
+    output_root: str | None = None,
     on_workdir: Callable[[str], None] | None = None,
     on_video_ready: Callable[[str, float], None] | None = None,
     on_preview_ready: Callable[[dict], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict:
     _raise_if_cancelled(cancel_event)
-    config = load_config()
+    config = config or load_config()
     source = str(request.get("source") or "").strip()
     if not source:
         raise ValueError("没有选择视频")
+    materials_text = str(request.get("materials_text") or "").strip()
 
     title = str(request.get("title") or "").strip()
     if not title:
         title = os.path.splitext(os.path.basename(source))[0] if not is_url(source) else "录播课程"
     title = sanitize_name(title)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    workdir = os.path.join(OUTPUT_DIR, f"{stamp}_{title}")
+    workdir = os.path.join(output_root or OUTPUT_DIR, f"{stamp}_{title}")
     os.makedirs(workdir, exist_ok=True)
     if on_workdir:
         on_workdir(workdir)
+    if materials_text:
+        with open(
+            os.path.join(workdir, "materials_context.txt"),
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            handle.write(materials_text + "\n")
+        log(f"已载入 {len(materials_text)} 字学习资料，将辅助理解课程")
 
     progress(3, "准备视频")
-    log(f"输出目录：{workdir}")
+    log("任务工作区已创建")
     if is_url(source) and on_preview_ready:
         try:
             preview = resolve_preview_streams(source, log, cancel_event)
@@ -2320,6 +2497,7 @@ def process_video(
         [],
         config["llm"],
         log,
+        materials_text=materials_text,
     )
     _raise_if_cancelled(cancel_event)
     chapters = write_semantic_timeline(workdir, outline)
@@ -2343,6 +2521,7 @@ def process_video(
                     58 + int(ratio * 17), message
                 ),
                 log=log,
+                chapters=chapters,
             )
             _raise_if_cancelled(cancel_event)
         except JobCancelled:
@@ -2366,7 +2545,7 @@ def process_video(
                 "、".join(seg["timestamp"] for seg in video_segments),
             )
         )
-        if _video_playback_policy() == "skip":
+        if _video_playback_policy(config) == "skip":
             frames = [
                 frame for frame in frames if not is_playback_frame(frame)
             ]
@@ -2384,6 +2563,7 @@ def process_video(
         include_self_test=bool(
             (config.get("handout") or {}).get("self_test", False)
         ),
+        materials_text=materials_text,
     )
     _raise_if_cancelled(cancel_event)
     progress(90, "讲义已生成")
@@ -2532,11 +2712,14 @@ def answer_question(
     workdir: str | None,
     question: str,
     timestamp: float | None,
+    *,
+    config: dict | None = None,
+    materials_text: str = "",
 ) -> str:
     question = question.strip()
     if not question:
         raise ValueError("问题不能为空")
-    config = load_config()
+    config = config or load_config()
     segments = _relevant_segments(workdir, timestamp, question)
     frames = load_workdir_json(workdir, "frames.json", [])
     nearby_frames = [
@@ -2555,6 +2738,13 @@ def answer_question(
         context_lines.append(
             f"[{fmt_ts(frame.get('time'))}] 画面：{frame.get('description', '')}"
         )
+    material_excerpt = _material_excerpt(
+        materials_text,
+        question,
+        max_chars=10_000,
+    )
+    if material_excerpt:
+        context_lines.append("学习资料：\n" + material_excerpt)
     context = "\n".join(context_lines)
 
     if has_model_config(config["llm"]) and context:
@@ -2565,13 +2755,15 @@ def answer_question(
                     {
                         "role": "system",
                         "content": (
-                            "你是课程笔记助教。只根据给定课堂转写和画面描述回答，"
-                            "引用相关时间戳；如果材料不足，要明确说明。回答使用中文。"
+                            "你是课程笔记助教。根据给定的课堂转写、画面描述和"
+                            "用户上传的学习资料回答。引用课堂内容时使用相关时间戳；"
+                            "引用学习资料时说明来自资料；如果材料不足，要明确说明。"
+                            "不要编造视频中没有出现的时间戳。回答使用中文。"
                         ),
                     },
                     {
                         "role": "user",
-                        "content": f"课堂材料：\n{context}\n\n问题：{question}",
+                        "content": f"可用学习上下文：\n{context}\n\n问题：{question}",
                     },
                 ],
                 max_tokens=1800,
@@ -2581,7 +2773,7 @@ def answer_question(
             pass
 
     if not context:
-        return "当前课程还没有可用的转写内容，请先生成笔记。"
+        return "当前课程还没有可用的转写或学习资料，请先生成笔记或上传资料。"
     first = segments[0] if segments else None
     if not segments:
         frame_text = " ".join(
@@ -2591,7 +2783,9 @@ def answer_question(
         )
         if frame_text:
             return "根据当前关键画面：" + frame_text[:900]
-        return "当前课程还没有可用的转写内容，请先生成笔记。"
+        if material_excerpt:
+            return "根据上传的学习资料：" + material_excerpt[:1200]
+        return "当前课程还没有可用的转写或学习资料，请先生成笔记或上传资料。"
     prefix = f"根据 {fmt_ts(first.get('offset'))} 附近的转写，" if first else "根据当前转写，"
     body = " ".join(str(segment.get("text") or "").strip() for segment in segments[:3])
     return prefix + body[:900]

@@ -10,6 +10,33 @@
     videoEmpty: $("#video-empty"),
     videoFile: $("#video-file"),
     titlebarFile: $("#titlebar-file"),
+    openFeedback: $("#open-feedback"),
+    feedbackDialog: $("#feedback-dialog"),
+    feedbackForm: $("#feedback-form"),
+    closeFeedback: $("#close-feedback"),
+    cancelFeedback: $("#cancel-feedback"),
+    feedbackQq: $("#feedback-qq"),
+    feedbackContent: $("#feedback-content"),
+    feedbackContentCount: $("#feedback-content-count"),
+    feedbackImagePicker: $("#feedback-image-picker"),
+    feedbackImageInput: $("#feedback-image-input"),
+    feedbackImageList: $("#feedback-image-list"),
+    feedbackMessage: $("#feedback-message"),
+    submitFeedback: $("#submit-feedback"),
+    openMaterials: $("#open-materials"),
+    materialsDialog: $("#materials-dialog"),
+    materialsCard: $("#materials-dialog .materials-card"),
+    closeMaterials: $("#close-materials"),
+    closeMaterialsFooter: $("#close-materials-footer"),
+    materialPicker: $("#material-picker"),
+    materialInput: $("#material-input"),
+    materialCount: $("#material-count"),
+    materialsProgress: $("#materials-progress"),
+    materialsProgressLabel: $("#materials-progress-label"),
+    materialsMessage: $("#materials-message"),
+    materialsList: $("#materials-list"),
+    notesPanel: $(".notes-panel"),
+    sourceCard: $("#source-dialog .dialog-card"),
     openVideo: $("#open-video"),
     emptyOpenVideo: $("#empty-open-video"),
     processVideo: $("#process-video"),
@@ -39,6 +66,9 @@
     apiContent: $("#api-content"),
     apiSummary: $("#api-summary"),
     apiStatus: $("#api-status"),
+    llmMode: $("#llm-mode"),
+    llmModeField: $("#llm-mode-field"),
+    llmSourceNote: $("#llm-source-note"),
     llmProvider: $("#llm-provider"),
     llmModel: $("#llm-model"),
     modelMenu: $("#llm-model-menu"),
@@ -49,6 +79,10 @@
     modelDetectState: $("#model-detect-state"),
     visionEnabled: $("#vision-enabled"),
     visionState: $("#vision-state"),
+    asrMode: $("#asr-mode"),
+    asrModeField: $("#asr-mode-field"),
+    asrSourceNote: $("#asr-source-note"),
+    asrSectionNote: $("#asr-section-note"),
     asrEngine: $("#asr-engine"),
     asrCloudFields: $("#asr-cloud-fields"),
     asrCloudBaseUrl: $("#asr-cloud-base-url"),
@@ -58,7 +92,6 @@
     configMessage: $("#config-message"),
     saveConfig: $("#save-config"),
     testLlm: $("#test-llm"),
-    openOutput: $("#open-output"),
     sourceDialog: $("#source-dialog"),
     browseLocal: $("#browse-local"),
     localVideoInput: $("#local-video-input"),
@@ -90,6 +123,10 @@
     userMuted: false,
     userVolume: 1,
     pendingResume: null,
+    feedbackImages: [],
+    materials: [],
+    materialsUploading: false,
+    localDistribution: false,
   };
 
   function icon(name) {
@@ -125,13 +162,14 @@
   }
 
   function canDiscoverModels(baseUrl, apiKey, allowShortKey = false) {
+    if (dom.llmMode.value !== "custom") return false;
     const normalized = normalizeBaseUrl(baseUrl);
     if (!/^https?:\/\//i.test(normalized)) return false;
     const typedKey = String(apiKey || "").trim();
     if (isLocalApi(normalized) || typedKey.length >= 8) return true;
     if (allowShortKey && typedKey) return true;
     const savedBaseUrl = normalizeBaseUrl(app.config?.llm?.base_url);
-    return Boolean(app.config?.llm_key_set && normalized === savedBaseUrl);
+    return Boolean(app.config?.llm?.configured && normalized === savedBaseUrl);
   }
 
   function syncModelMenuSelection() {
@@ -184,6 +222,10 @@
   }
 
   async function openModelMenu() {
+    if (dom.llmMode.value !== "custom") {
+      setText(dom.modelDetectState, "平台模型由管理员维护");
+      return;
+    }
     const baseUrl = dom.llmBaseUrl.value.trim();
     const apiKey = dom.llmApiKey.value.trim();
     if (!app.discoveredModels.length) {
@@ -208,6 +250,10 @@
 
   function scheduleModelDiscovery(delay = 800, allowShortKey = false) {
     clearTimeout(app.modelDiscoveryTimer);
+    if (dom.llmMode.value !== "custom") {
+      setText(dom.modelDetectState, "平台模型由管理员维护");
+      return;
+    }
     const baseUrl = dom.llmBaseUrl.value.trim();
     const apiKey = dom.llmApiKey.value.trim();
     if (!baseUrl) {
@@ -226,6 +272,7 @@
   }
 
   async function discoverModels(allowShortKey = false) {
+    if (dom.llmMode.value !== "custom") return;
     const baseUrl = dom.llmBaseUrl.value.trim();
     const apiKey = dom.llmApiKey.value.trim();
     if (!canDiscoverModels(baseUrl, apiKey, allowShortKey)) return;
@@ -238,6 +285,7 @@
         method: "POST",
         body: JSON.stringify({
           llm: {
+            mode: "custom",
             provider: dom.llmProvider.value,
             base_url: baseUrl,
             api_key: apiKey,
@@ -289,9 +337,433 @@
     }, 4200);
   }
 
+  function formatBytes(value) {
+    const bytes = Math.max(0, Number(value) || 0);
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function setMaterialsMessage(message, kind = "") {
+    if (!dom.materialsMessage) return;
+    dom.materialsMessage.textContent = message || "";
+    dom.materialsMessage.dataset.kind = kind;
+  }
+
+  function setMaterialsProgress(ratio, label = "正在上传资料…") {
+    if (!dom.materialsProgress) return;
+    const visible = ratio !== null && ratio !== undefined;
+    dom.materialsProgress.hidden = !visible;
+    if (!visible) return;
+    const value = Math.min(100, Math.max(0, Math.round(Number(ratio) * 100)));
+    const fill = $(".materials-progress-track span", dom.materialsProgress);
+    if (fill) fill.style.width = `${value}%`;
+    setText(dom.materialsProgressLabel, `${label} ${value}%`);
+  }
+
+  function renderMaterials() {
+    if (!dom.materialsList) return;
+    const materials = Array.isArray(app.materials) ? app.materials : [];
+    setText(dom.materialCount, String(materials.length));
+    if (dom.materialCount) dom.materialCount.hidden = materials.length === 0;
+    dom.materialsList.replaceChildren();
+    if (!materials.length) {
+      const empty = document.createElement("div");
+      empty.className = "materials-empty";
+      empty.textContent = "还没有上传学习资料。上传后可辅助生成课程结构和讲义。";
+      dom.materialsList.appendChild(empty);
+      refreshIcons();
+      return;
+    }
+
+    materials.forEach((material) => {
+      const item = document.createElement("div");
+      item.className = "material-item";
+
+      const fileIcon = document.createElement("span");
+      fileIcon.className = "material-file-icon";
+      fileIcon.innerHTML = icon("file-text");
+
+      const copy = document.createElement("div");
+      copy.className = "material-copy";
+      const name = document.createElement("strong");
+      name.textContent = material.filename || "未命名资料";
+      name.title = material.filename || "";
+      const detail = document.createElement("small");
+      detail.textContent = `${formatBytes(material.size)} · 提取 ${Number(
+        material.char_count || 0,
+      ).toLocaleString()} 字`;
+      copy.append(name, detail);
+
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "icon-button material-delete";
+      remove.title = "删除资料";
+      remove.setAttribute("aria-label", `删除 ${material.filename || "资料"}`);
+      remove.innerHTML = icon("trash-2");
+      remove.addEventListener("click", () => removeMaterial(material));
+
+      item.append(fileIcon, copy, remove);
+      dom.materialsList.appendChild(item);
+    });
+    refreshIcons();
+  }
+
+  async function loadMaterials() {
+    const data = await requestJson("/api/materials");
+    app.materials = Array.isArray(data.materials) ? data.materials : [];
+    renderMaterials();
+    return app.materials;
+  }
+
+  async function openMaterialsDialog() {
+    setMaterialsMessage("");
+    setMaterialsProgress(null);
+    if (dom.materialsDialog) dom.materialsDialog.showModal();
+    try {
+      await loadMaterials();
+    } catch (error) {
+      setMaterialsMessage(error.message, "error");
+    }
+  }
+
+  function uploadMaterialFile(file, onProgress) {
+    return new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest();
+      request.open(
+        "POST",
+        `/api/upload-material?filename=${encodeURIComponent(file.name)}`,
+      );
+      request.withCredentials = true;
+      request.setRequestHeader(
+        "Content-Type",
+        file.type || "application/octet-stream",
+      );
+      request.upload.addEventListener("progress", (event) => {
+        if (event.lengthComputable && event.total > 0) {
+          onProgress(event.loaded / event.total);
+        }
+      });
+      request.addEventListener("load", () => {
+        let data = {};
+        try {
+          data = JSON.parse(request.responseText || "{}");
+        } catch {
+          data = {};
+        }
+        if (request.status >= 200 && request.status < 300) {
+          resolve(data);
+          return;
+        }
+        reject(
+          new Error(
+            data.error || `资料上传失败（HTTP ${request.status || "未知"}）`,
+          ),
+        );
+      });
+      request.addEventListener("error", () => {
+        reject(new Error("资料上传失败，请检查网络连接"));
+      });
+      request.addEventListener("abort", () => {
+        reject(new Error("资料上传已取消"));
+      });
+      request.send(file);
+    });
+  }
+
+  async function uploadMaterials(files) {
+    const selected = Array.from(files || []).filter(Boolean);
+    if (!selected.length || app.materialsUploading) return;
+    const allowedExtensions = /\.(pdf|pptx|docx|txt|md|png|jpe?g|webp|bmp)$/i;
+    const imageExtensions = /\.(png|jpe?g|webp|bmp)$/i;
+    const remaining = Math.max(0, 8 - app.materials.length);
+    if (selected.length > remaining) {
+      const message = `每个工作区最多保存 8 份资料，当前还可上传 ${remaining} 份。`;
+      setMaterialsMessage(message, "error");
+      showToast(message, "error");
+      return;
+    }
+    for (const file of selected) {
+      if (!allowedExtensions.test(file.name)) {
+        const message = `不支持 ${file.name}；支持 PDF、PPTX、DOCX、TXT、Markdown 及常见图片（旧版 .ppt 请先另存为 .pptx）。`;
+        setMaterialsMessage(message, "error");
+        showToast(message, "error");
+        return;
+      }
+      if (file.size > 20 * 1024 * 1024) {
+        const message = `${file.name} 超过 20 MB 限制。`;
+        setMaterialsMessage(message, "error");
+        showToast(message, "error");
+        return;
+      }
+    }
+
+    app.materialsUploading = true;
+    dom.materialPicker.disabled = true;
+    setMaterialsMessage("");
+    const dialogClosed = !dom.materialsDialog || !dom.materialsDialog.open;
+    if (dialogClosed) {
+      showToast(`正在上传 ${selected.length} 份资料并提取文字…`, "info");
+    }
+    try {
+      for (let index = 0; index < selected.length; index += 1) {
+        const file = selected[index];
+        setMaterialsProgress(0, `正在上传 ${index + 1}/${selected.length}：${file.name}`);
+        const data = await uploadMaterialFile(file, (ratio) => {
+          let extractHint = "";
+          if (/\.pdf$/i.test(file.name)) {
+            extractHint = "并检测扫描页";
+          } else if (imageExtensions.test(file.name)) {
+            extractHint = "并识别图片文字";
+          }
+          const label = ratio >= 0.999
+            ? `上传完成，正在提取文字${extractHint}`
+            : `正在上传 ${index + 1}/${selected.length}：${file.name}`;
+          setMaterialsProgress(ratio, label);
+        });
+        app.materials = Array.isArray(data.materials) ? data.materials : app.materials;
+        renderMaterials();
+      }
+      setMaterialsProgress(null);
+      setMaterialsMessage("资料已保存，扫描版 PDF 与图片已自动执行 OCR。若已有笔记，请点击“重新生成”让笔记吸收新资料。", "success");
+      showToast(`已上传 ${selected.length} 份学习资料`, "success");
+      syncProcessButton();
+    } catch (error) {
+      setMaterialsProgress(null);
+      setMaterialsMessage(error.message, "error");
+      showToast(error.message, "error");
+    } finally {
+      app.materialsUploading = false;
+      dom.materialPicker.disabled = false;
+      dom.materialInput.value = "";
+    }
+  }
+
+  /**
+   * 为指定容器绑定文件拖拽上传交互（含防闪烁计数与高亮态）。
+   */
+  function bindFileDropZone(element, onFiles) {
+    if (!element) return;
+    let dragDepth = 0;
+
+    const hasFiles = (event) => {
+      const types = event.dataTransfer?.types;
+      return Boolean(types && Array.from(types).includes("Files"));
+    };
+
+    const clearHighlight = () => {
+      dragDepth = 0;
+      element.classList.remove("is-dragover");
+    };
+
+    element.addEventListener("dragenter", (event) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      dragDepth += 1;
+      element.classList.add("is-dragover");
+    });
+
+    element.addEventListener("dragover", (event) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = "copy";
+      }
+      element.classList.add("is-dragover");
+    });
+
+    element.addEventListener("dragleave", (event) => {
+      if (!hasFiles(event)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) {
+        element.classList.remove("is-dragover");
+      }
+    });
+
+    element.addEventListener("drop", (event) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      clearHighlight();
+      const files = event.dataTransfer?.files;
+      if (files && files.length) {
+        onFiles(files);
+      }
+    });
+  }
+
+  async function removeMaterial(material) {
+    if (!material?.id) return;
+    if (!window.confirm(`确定删除“${material.filename || "这份资料"}”吗？`)) return;
+    try {
+      const data = await requestJson("/api/material/delete", {
+        method: "POST",
+        body: JSON.stringify({ id: material.id }),
+      });
+      app.materials = Array.isArray(data.materials) ? data.materials : [];
+      renderMaterials();
+      setMaterialsMessage("资料已删除。若已有笔记，请点击“重新生成”同步更新。", "success");
+      showToast("学习资料已删除", "success");
+      syncProcessButton();
+    } catch (error) {
+      setMaterialsMessage(error.message, "error");
+      showToast(error.message, "error");
+    }
+  }
+
+  function clearFeedbackMessage() {
+    setText(dom.feedbackMessage, "");
+  }
+
+  function setFeedbackMessage(message) {
+    setText(dom.feedbackMessage, message);
+  }
+
+  function renderFeedbackImages() {
+    if (!dom.feedbackImageList) return;
+    dom.feedbackImageList.replaceChildren();
+    dom.feedbackImageList.hidden = app.feedbackImages.length === 0;
+    app.feedbackImages.forEach((item, index) => {
+      const card = document.createElement("div");
+      card.className = "feedback-image-item";
+      const image = document.createElement("img");
+      image.src = item.preview;
+      image.alt = item.file.name || `反馈图片 ${index + 1}`;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "feedback-image-remove";
+      remove.setAttribute("aria-label", `移除图片 ${index + 1}`);
+      remove.textContent = "×";
+      remove.addEventListener("click", () => {
+        URL.revokeObjectURL(item.preview);
+        app.feedbackImages.splice(index, 1);
+        renderFeedbackImages();
+      });
+      card.append(image, remove);
+      dom.feedbackImageList.appendChild(card);
+    });
+  }
+
+  function addFeedbackImages(files) {
+    const supported = new Set([
+      "image/png",
+      "image/jpeg",
+      "image/webp",
+      "image/gif",
+    ]);
+    const next = Array.from(files || []);
+    let rejected = "";
+    let totalBytes = app.feedbackImages.reduce(
+      (sum, item) => sum + item.file.size,
+      0,
+    );
+
+    for (const file of next) {
+      if (app.feedbackImages.length >= 6) {
+        rejected = "最多添加 6 张图片";
+        break;
+      }
+      if (!supported.has(file.type)) {
+        rejected = "仅支持 PNG、JPEG、WebP 或 GIF 图片";
+        continue;
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        rejected = "单张图片不能超过 5 MB";
+        continue;
+      }
+      if (totalBytes + file.size > 15 * 1024 * 1024) {
+        rejected = "图片总大小不能超过 15 MB";
+        break;
+      }
+      app.feedbackImages.push({
+        file,
+        preview: URL.createObjectURL(file),
+      });
+      totalBytes += file.size;
+    }
+
+    renderFeedbackImages();
+    if (rejected) showToast(rejected, "error");
+  }
+
+  function resetFeedbackForm() {
+    if (dom.feedbackForm) dom.feedbackForm.reset();
+    app.feedbackImages.forEach((item) => URL.revokeObjectURL(item.preview));
+    app.feedbackImages = [];
+    renderFeedbackImages();
+    setText(dom.feedbackContentCount, "0 / 5000");
+    clearFeedbackMessage();
+    if (dom.feedbackImageInput) dom.feedbackImageInput.value = "";
+    if (dom.submitFeedback) {
+      dom.submitFeedback.disabled = false;
+      dom.submitFeedback.innerHTML = `${icon("send")}提交反馈`;
+      refreshIcons();
+    }
+  }
+
+  function openFeedbackDialog() {
+    if (!dom.feedbackDialog) return;
+    clearFeedbackMessage();
+    dom.feedbackDialog.showModal();
+    setTimeout(() => dom.feedbackQq?.focus(), 0);
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error(`无法读取图片：${file.name}`));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function submitFeedback(event) {
+    event.preventDefault();
+    const qq = dom.feedbackQq.value.trim();
+    const content = dom.feedbackContent.value.trim();
+    if (!/^[1-9]\d{4,11}$/.test(qq)) {
+      setFeedbackMessage("请填写有效的 QQ 号");
+      dom.feedbackQq.focus();
+      return;
+    }
+    if (!content && app.feedbackImages.length === 0) {
+      setFeedbackMessage("请填写反馈内容或添加图片");
+      dom.feedbackContent.focus();
+      return;
+    }
+
+    clearFeedbackMessage();
+    dom.submitFeedback.disabled = true;
+    dom.submitFeedback.textContent = "提交中…";
+    try {
+      const images = await Promise.all(
+        app.feedbackImages.map(async (item) => ({
+          name: item.file.name,
+          type: item.file.type,
+          data_url: await readFileAsDataUrl(item.file),
+        })),
+      );
+      await requestJson("/api/feedback", {
+        method: "POST",
+        body: JSON.stringify({ qq, content, images }),
+      });
+      dom.feedbackDialog.close();
+      resetFeedbackForm();
+      showToast("反馈已提交，感谢你的帮助", "success");
+    } catch (error) {
+      setFeedbackMessage(error.message || "反馈提交失败");
+    } finally {
+      if (!dom.submitFeedback.disabled) return;
+      dom.submitFeedback.disabled = false;
+      dom.submitFeedback.innerHTML = `${icon("send")}提交反馈`;
+      refreshIcons();
+    }
+  }
+
   async function requestJson(url, options = {}) {
     const response = await fetch(url, {
       ...options,
+      credentials: "same-origin",
       headers: {
         "Content-Type": "application/json",
         ...(options.headers || {}),
@@ -483,10 +955,20 @@
 
   function videoPlaybackUrl(video) {
     const streamUrl = String(video?.stream_url || "");
-    const source = String(video?.source || "");
-    if (!streamUrl || !source) return streamUrl;
+    const version = String(video?.version || "");
+    if (!streamUrl || !version) return streamUrl;
     const separator = streamUrl.includes("?") ? "&" : "?";
-    return `${streamUrl}${separator}v=${encodeURIComponent(source)}`;
+    return `${streamUrl}${separator}v=${encodeURIComponent(version)}`;
+  }
+
+  function syncProcessButton() {
+    const hasVideo = Boolean(
+      app.state?.video?.available || app.state?.video?.remote,
+    );
+    const running =
+      app.job?.status === "running" || app.job?.status === "queued";
+    dom.processVideo.hidden = !hasVideo || running;
+    dom.processVideo.disabled = running;
   }
 
   function renderVideoState() {
@@ -512,6 +994,7 @@
       attachVideoSource("");
       setVideoEmpty(true, "打开一段课程视频", "支持本地视频、课程录像和视频链接");
     }
+    syncProcessButton();
   }
 
   function renderTimeline() {
@@ -519,7 +1002,10 @@
     const isChapterView = app.timelineMode === "chapters";
     const isPending = app.timelineMode === "pending";
     const isRunning =
-      app.job?.status === "running" || app.state?.job?.status === "running";
+      app.job?.status === "running" ||
+      app.job?.status === "queued" ||
+      app.state?.job?.status === "running" ||
+      app.state?.job?.status === "queued";
     dom.timestampList.innerHTML = "";
     app.timestampNodes = [];
     app.activeSegment = -1;
@@ -662,7 +1148,7 @@
 
   function renderNote(note) {
     if (!note || !note.ready) {
-      if (app.job?.status === "running") {
+      if (app.job?.status === "running" || app.job?.status === "queued") {
         renderNoteProgress(app.job.message || "正在生成课程笔记", app.job.progress);
         return;
       }
@@ -706,51 +1192,154 @@
     dom.openPdf.disabled = !note.pdf_ready;
   }
 
+  function setLlmCustomFieldsEnabled(enabled) {
+    [
+      dom.llmProvider,
+      dom.llmModel,
+      dom.llmBaseUrl,
+      dom.llmApiKey,
+      dom.modelMenuToggle,
+    ].forEach((element) => {
+      if (element) element.disabled = !enabled;
+    });
+  }
+
+  function toggleModelSourceFields() {
+    const local = app.localDistribution;
+    const llmMode = local ? "custom" : dom.llmMode.value || "platform";
+    const asrMode = dom.asrMode.value || "platform";
+    const asrEngine = dom.asrEngine.value || "local";
+    dom.llmModeField.hidden = local;
+    dom.asrModeField.hidden = local;
+    setLlmCustomFieldsEnabled(local || llmMode === "custom");
+    dom.llmBaseUrl.placeholder =
+      llmMode === "platform"
+        ? "由管理员配置，不显示"
+        : "https://api.example.com/v1";
+    dom.llmApiKey.placeholder =
+      llmMode === "platform"
+        ? "平台模型不显示 API Key"
+        : "留空则保留已保存的 Key";
+    dom.asrEngine.disabled = !local && asrMode === "custom";
+    dom.asrCloudFields.hidden =
+      asrEngine !== "cloud" || (!local && asrMode !== "custom");
+    if (llmMode === "platform") {
+      setText(
+        dom.llmSourceNote,
+        "使用管理员配置的平台模型，API Key 不会显示",
+      );
+    } else {
+      setText(
+        dom.llmSourceNote,
+        local
+          ? "填写自己的 OpenAI 兼容接口，API Key 只保存在本机"
+          : "使用你自己的模型配置，API Key 只保存加密值",
+      );
+    }
+    if (local) {
+      setText(dom.asrSectionNote, "本地 Whisper，也可连接自己的云端转写");
+      setText(
+        dom.asrSourceNote,
+        asrEngine === "cloud" ? "使用自己的云端转写服务" : "使用本机 Whisper",
+      );
+    } else if (asrMode === "platform") {
+      setText(dom.asrSectionNote, "默认使用平台语音模型");
+      setText(dom.asrSourceNote, "使用管理员配置的语音模型");
+    } else {
+      setText(dom.asrSectionNote, "使用自己的云端语音模型");
+      setText(dom.asrSourceNote, "使用你自己的云端语音模型");
+    }
+  }
+
   function renderConfig(config) {
     app.config = config || {};
+    app.localDistribution = app.config.distribution === "local";
     const llm = app.config.llm || {};
     const vision = app.config.vision || {};
     const asr = app.config.asr || {};
-    dom.llmProvider.value = llm.provider || "DeepSeek";
-    dom.llmModel.value = llm.model || "deepseek-chat";
-    dom.llmBaseUrl.value = llm.base_url || "https://api.deepseek.com/v1";
-    dom.visionEnabled.checked = vision.enabled !== false;
-    dom.asrEngine.value = asr.engine || "local";
-    dom.asrCloudBaseUrl.value =
-      asr.cloud?.base_url || "https://api.siliconflow.cn/v1";
-    dom.asrCloudModel.value = asr.cloud?.model || "FunAudioLLM/SenseVoiceSmall";
-    setText(
-      dom.asrCloudKeyState,
-      asr.cloud_key_set ? "已保存云端 Key，可留空保持不变" : "尚未保存云端 Key",
-    );
-    toggleAsrCloudFields();
+    const llmMode = app.localDistribution
+      ? "custom"
+      : llm.mode === "custom"
+        ? "custom"
+        : "platform";
+    const asrMode = asr.mode === "custom" ? "custom" : "platform";
+    dom.llmMode.value = llmMode;
+    dom.asrMode.value = asrMode;
+
+    dom.llmProvider.value =
+      llm.provider || (app.localDistribution ? "OpenAI 兼容" : "平台模型");
+    dom.llmModel.value = llm.model || "";
+    dom.llmBaseUrl.value = llm.base_url || "";
+    dom.llmBaseUrl.placeholder =
+      llmMode === "platform"
+        ? "由管理员配置，不显示"
+        : "https://api.example.com/v1";
+    dom.llmApiKey.placeholder =
+      llmMode === "platform"
+        ? "平台模型不显示 API Key"
+        : "留空则保留已保存的 Key";
     setText(
       dom.llmKeyState,
-      app.config.llm_key_set
-        ? "已保存 API Key，可留空保持不变"
-        : isLocalApi(llm.base_url)
-          ? "本地 API，无需 API Key"
-          : "尚未保存 API Key",
+      llmMode === "platform"
+        ? llm.configured
+          ? "平台模型已由管理员配置"
+          : "管理员尚未配置平台模型"
+        : llm.configured
+          ? "已保存自有 Key，可留空保持不变"
+          : "尚未保存自有 Key",
     );
+
+    dom.visionEnabled.checked = vision.enabled !== false;
+    dom.asrEngine.value = asr.engine || (asrMode === "custom" ? "cloud" : "local");
+    dom.asrCloudBaseUrl.value = asr.cloud?.base_url || "";
+    dom.asrCloudModel.value = asr.cloud?.model || "";
+    setText(
+      dom.asrCloudKeyState,
+      asrMode === "platform"
+        ? asr.cloud?.configured
+          ? "平台语音模型已配置"
+          : "管理员尚未配置平台语音模型"
+        : asr.cloud?.configured
+          ? "已保存自有语音 Key，可留空保持不变"
+          : "尚未保存自有语音 Key",
+    );
+    toggleModelSourceFields();
+    setText(
+      dom.configMessage,
+      app.localDistribution
+        ? "配置只保存在本机"
+        : "配置只保存在当前匿名工作区",
+    );
+
     if (!app.discoveredModels.length) {
       setText(
         dom.modelDetectState,
-        app.config.llm_key_set || isLocalApi(llm.base_url)
-          ? "展开配置后会自动获取可用模型"
-          : "填写 Base URL 和 API Key 后自动获取可用模型",
+        llmMode === "platform" && !app.localDistribution
+          ? "平台模型由管理员维护"
+          : llm.configured
+            ? "填写接口后可自动获取可用模型"
+            : "填写 Base URL 和 API Key 后自动获取可用模型",
       );
     }
-    const modelConfigured = app.config.llm_key_set || isLocalApi(llm.base_url);
+    const modelConfigured = Boolean(llm.configured);
     setText(
       dom.apiSummary,
       modelConfigured
-        ? `${llm.provider || "统一模型"} · ${llm.model || "已配置"} · 统一 API`
+        ? `${
+            app.localDistribution
+              ? "云端模型"
+              : llmMode === "platform"
+                ? "平台模型"
+                : "自有模型"
+          } · ${
+            llm.model || "已配置"
+          } · 云端 API`
         : "尚未配置模型 API",
     );
-    setText(dom.apiStatus, vision.enabled === false ? "纯音频模式" : "统一模型");
+    setText(dom.apiStatus, vision.enabled === false ? "纯音频模式" : "云端模型");
     setText(
       dom.visionState,
-      vision.enabled === false ? "画面分析已关闭" : "使用统一模型识别关键画面",
+      vision.enabled === false ? "画面分析已关闭" : "使用云端模型识别关键画面",
     );
   }
 
@@ -759,7 +1348,12 @@
     renderVideoState();
     if (app.state.job) {
       applyJob(app.state.job);
-      if (app.state.job.status === "running") startPolling(app.state.job.id);
+      if (
+        app.state.job.status === "running" ||
+        app.state.job.status === "queued"
+      ) {
+        startPolling(app.state.job.id);
+      }
     }
     return app.state;
   }
@@ -792,10 +1386,7 @@
   function applyJob(job) {
     if (!job) return;
     app.job = job;
-    if (job.workdir && app.state) {
-      app.state.workdir = job.workdir;
-    }
-    if (job.preview_stream_url && !job.video_path && app.state) {
+    if (job.preview_stream_url && !job.video_ready && app.state) {
       const previewSource = `preview:${job.id}`;
       if (
         app.state.video?.source !== previewSource ||
@@ -808,23 +1399,26 @@
           remote: false,
           stream_url: job.preview_stream_url,
           preview_audio_url: job.preview_audio_url || "",
+          version: job.id,
         };
         renderVideoState();
       }
     }
-    if (job.video_path && app.state?.video?.source !== job.video_path) {
-      const previewWasActive = String(app.state?.video?.source || "").startsWith(
-        "preview:",
-      );
+    if (
+      job.video_ready &&
+      app.state?.video?.version !== job.video_version
+    ) {
+      const previewWasActive = String(app.state?.video?.source || "").startsWith("preview:");
       const resumeTime = previewWasActive ? Number(dom.video.currentTime) || 0 : 0;
       const resumePlayback = previewWasActive && !dom.video.paused;
       app.state.video = {
         ...(app.state.video || {}),
-        source: job.video_path,
+        source: "local",
         available: true,
         remote: false,
         stream_url: "/api/video/stream",
         preview_audio_url: "",
+        version: job.video_version || job.id,
       };
       app.pendingResume = previewWasActive
         ? { time: resumeTime, play: resumePlayback }
@@ -833,14 +1427,21 @@
     }
     const status = job.status || "running";
     const progress = Number(job.progress) || 0;
-    if (status === "running") {
+    if (status === "queued") {
+      dom.processVideo.hidden = true;
+      dom.processVideo.disabled = true;
+      dom.jobProgress.hidden = false;
+      setJobStatus("排队中", "running");
+      if (!app.noteReady) {
+        renderNoteProgress(job.message || "等待处理", 0);
+      }
+    } else if (status === "running") {
       dom.processVideo.hidden = true;
       dom.processVideo.disabled = true;
       dom.jobProgress.hidden = false;
       setJobProgress(progress, job.message || "处理中");
     } else if (status === "complete") {
-      dom.processVideo.hidden = true;
-      dom.processVideo.disabled = false;
+      syncProcessButton();
       dom.jobProgress.hidden = false;
       setJobStatus("生成完成", "");
       if (dom.progressValue) dom.progressValue.style.width = "100%";
@@ -872,15 +1473,14 @@
         );
       }
     } else {
-      dom.processVideo.hidden = true;
-      dom.processVideo.disabled = false;
+      syncProcessButton();
     }
   }
 
   async function refreshLiveJob(job) {
-    if (!job?.workdir) return;
-    if (app.liveWorkdir !== job.workdir) {
-      app.liveWorkdir = job.workdir;
+    if (!job?.has_workdir) return;
+    if (app.liveWorkdir !== job.id) {
+      app.liveWorkdir = job.id;
       app.lastLiveRefresh = 0;
     }
     const now = Date.now();
@@ -918,7 +1518,7 @@
       try {
         const job = await requestJson(`/api/job?id=${encodeURIComponent(jobId)}`);
         applyJob(job);
-        if (job.status === "running") {
+        if (job.status === "running" || job.status === "queued") {
           await refreshLiveJob(job);
           app.pollTimer = setTimeout(poll, 900);
           return;
@@ -941,7 +1541,7 @@
     try {
       await loadState();
       await Promise.all([loadTimeline(), loadNote()]);
-      if (job?.result?.video_path) {
+      if (job?.video_ready) {
         attachVideoSource(
           videoPlaybackUrl(app.state?.video),
           app.state?.video?.preview_audio_url || "",
@@ -985,6 +1585,7 @@
         "POST",
         `/api/upload-video?filename=${encodeURIComponent(file.name)}`,
       );
+      request.withCredentials = true;
       request.setRequestHeader(
         "Content-Type",
         file.type || "application/octet-stream",
@@ -1086,7 +1687,7 @@
   }
 
   async function startProcess() {
-    if (!app.state?.video?.source) {
+    if (!app.state?.video?.available && !app.state?.video?.remote) {
       dom.sourceDialog.showModal();
       return false;
     }
@@ -1159,6 +1760,7 @@
   function collectConfig() {
     return {
       llm: {
+        mode: dom.llmMode.value,
         provider: dom.llmProvider.value,
         model: dom.llmModel.value.trim(),
         base_url: dom.llmBaseUrl.value.trim(),
@@ -1168,6 +1770,7 @@
         enabled: dom.visionEnabled.checked,
       },
       asr: {
+        mode: dom.asrMode.value,
         engine: dom.asrEngine.value,
         cloud: {
           base_url: dom.asrCloudBaseUrl.value.trim(),
@@ -1189,7 +1792,10 @@
       dom.llmApiKey.value = "";
       dom.asrCloudApiKey.value = "";
       if (showMessage) {
-        setText(dom.configMessage, "已保存到本机");
+        setText(
+          dom.configMessage,
+          app.localDistribution ? "已保存到本机配置" : "已保存到当前匿名工作区",
+        );
         showToast("API 配置已保存", "success");
       }
       return config;
@@ -1255,8 +1861,7 @@
   }
 
   function toggleAsrCloudFields() {
-    const isCloud = dom.asrEngine.value === "cloud";
-    dom.asrCloudFields.hidden = !isCloud;
+    toggleModelSourceFields();
   }
 
   function bindVideoEvents() {
@@ -1388,6 +1993,51 @@
   }
 
   function bindEvents() {
+    dom.openFeedback.addEventListener("click", openFeedbackDialog);
+    dom.closeFeedback.addEventListener("click", () => dom.feedbackDialog.close());
+    dom.cancelFeedback.addEventListener("click", () => dom.feedbackDialog.close());
+    dom.feedbackForm.addEventListener("submit", submitFeedback);
+    dom.feedbackContent.addEventListener("input", () => {
+      setText(
+        dom.feedbackContentCount,
+        `${dom.feedbackContent.value.length} / 5000`,
+      );
+      clearFeedbackMessage();
+    });
+    dom.feedbackQq.addEventListener("input", clearFeedbackMessage);
+    dom.feedbackImagePicker.addEventListener("click", () => {
+      dom.feedbackImageInput.click();
+    });
+    dom.feedbackImageInput.addEventListener("change", () => {
+      addFeedbackImages(dom.feedbackImageInput.files);
+      dom.feedbackImageInput.value = "";
+    });
+    dom.feedbackDialog.addEventListener("paste", (event) => {
+      const files = Array.from(event.clipboardData?.items || [])
+        .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+        .map((item) => item.getAsFile())
+        .filter(Boolean);
+      if (files.length) {
+        event.preventDefault();
+        addFeedbackImages(files);
+      }
+    });
+    dom.feedbackDialog.addEventListener("click", (event) => {
+      if (event.target === dom.feedbackDialog) dom.feedbackDialog.close();
+    });
+    dom.openMaterials.addEventListener("click", openMaterialsDialog);
+    dom.closeMaterials.addEventListener("click", () => dom.materialsDialog.close());
+    dom.closeMaterialsFooter.addEventListener("click", () => dom.materialsDialog.close());
+    dom.materialPicker.addEventListener("click", () => {
+      dom.materialInput.value = "";
+      dom.materialInput.click();
+    });
+    dom.materialInput.addEventListener("change", () => {
+      uploadMaterials(dom.materialInput.files);
+    });
+    dom.materialsDialog.addEventListener("click", (event) => {
+      if (event.target === dom.materialsDialog) dom.materialsDialog.close();
+    });
     dom.openVideo.addEventListener("click", () => dom.sourceDialog.showModal());
     dom.emptyOpenVideo.addEventListener("click", () => dom.sourceDialog.showModal());
     dom.browseLocal.addEventListener("click", chooseLocalVideo);
@@ -1430,25 +2080,58 @@
     dom.llmBaseUrl.addEventListener("change", () => scheduleModelDiscovery(0));
     dom.llmApiKey.addEventListener("input", () => scheduleModelDiscovery());
     dom.llmApiKey.addEventListener("change", () => scheduleModelDiscovery(0, true));
-    dom.asrEngine.addEventListener("change", toggleAsrCloudFields);
+    dom.llmMode.addEventListener("change", () => {
+      app.discoveredModels = [];
+      renderModelOptions([]);
+      toggleModelSourceFields();
+      scheduleModelDiscovery(100);
+    });
+    dom.asrMode.addEventListener("change", toggleModelSourceFields);
+    dom.asrEngine.addEventListener("change", toggleModelSourceFields);
     dom.saveConfig.addEventListener("click", () => saveConfig(true));
     dom.testLlm.addEventListener("click", testLlm);
-    dom.openOutput.addEventListener("click", async () => {
-      try {
-        await requestJson("/api/open-output", { method: "POST", body: "{}" });
-      } catch (error) {
-        showToast(error.message, "error");
-      }
-    });
     dom.openPdf.addEventListener("click", async () => {
       try {
-        await requestJson("/api/open-pdf", { method: "POST", body: "{}" });
+        const response = await fetch("/api/download-pdf", {
+          credentials: "same-origin",
+        });
+        if (!response.ok) {
+          let data = {};
+          try {
+            data = await response.json();
+          } catch {
+            data = {};
+          }
+          throw new Error(data.error || "PDF 尚未生成");
+        }
+        const blob = await response.blob();
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = "handout.pdf";
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       } catch (error) {
         showToast(error.message, "error");
       }
     });
     dom.sourceDialog.addEventListener("click", (event) => {
       if (event.target === dom.sourceDialog) dom.sourceDialog.close();
+    });
+    bindFileDropZone(dom.materialsCard, (files) => uploadMaterials(files));
+    bindFileDropZone(dom.notesPanel, (files) => uploadMaterials(files));
+    bindFileDropZone(dom.sourceCard, (files) => {
+      if (files[0]) uploadLocalVideo(files[0]);
+    });
+    window.addEventListener("dragover", (event) => {
+      if (event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes("Files")) {
+        event.preventDefault();
+      }
+    });
+    window.addEventListener("drop", (event) => {
+      if (event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes("Files")) {
+        event.preventDefault();
+      }
     });
     bindVideoEvents();
   }
@@ -1460,7 +2143,7 @@
     updateVolumeIcon();
     try {
       await loadState();
-      await Promise.all([loadConfig(), loadTimeline(), loadNote()]);
+      await Promise.all([loadConfig(), loadTimeline(), loadNote(), loadMaterials()]);
     } catch (error) {
       showToast(error.message || "应用加载失败", "error");
       setJobStatus("连接失败", "error");

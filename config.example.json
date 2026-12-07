@@ -21,7 +21,14 @@
   },
   "vision": {
     "enabled": true,
+    "sampling_mode": "hybrid",
     "sample_interval": 90,
+    "scan_fps": 1,
+    "scene_threshold": 0.18,
+    "settle_seconds": 2,
+    "scene_min_gap": 10,
+    "chapter_anchor_offset": 5,
+    "fallback_interval": 480,
     "max_frames": 24,
     "video_playback": "tag"
   },

@@ -7,7 +7,8 @@
 - 支持解析的网站可边下载边播放，完整视频下载后保留进度切换到本地文件。
 - 先分析课程知识主线，再按自然章节生成时间戳，不按固定段落堆砌标记。
 - 生成 Markdown、HTML 和 PDF 讲义，支持围绕当前课程提问。
-- 文本与画面理解共用一套 OpenAI 兼容 API；不支持图片的模型会自动退回纯转写笔记。
+- 文本与画面理解共用一套云端 OpenAI 兼容 API；不支持图片的模型会自动退回纯转写笔记。
+- 画面采样会检测 PPT 翻页、板书变化等场景切换，在变化后取稳定画面；固定采样保留为自动兜底。
 - 本地 Faster Whisper 或云端转写；NVIDIA CUDA 不可用时自动回退 CPU。
 - 播放器支持进度跳转、全屏，以及鼠标悬停时展开的竖向音量滑轨。
 
@@ -32,14 +33,12 @@ py -3.11 -m venv .venv
 
 ## 配置
 
-直接在界面底部展开“API 配置”，填写 Base URL、API Key 和模型。配置会自动保存在本机 `config.json`，该文件不会提交到仓库。
+直接在界面底部展开“API 配置”，填写 Base URL、API Key 和模型。用户配置保存在本机 `data` 目录，API Key 使用本机密钥加密。
 
-- 可以使用 DeepSeek、SiliconFlow、其他 OpenAI 兼容服务，或本地 Ollama。
-- 统一模型不支持图片时，音频转写和文本笔记仍然可用，但不会利用板书、幻灯片和图表。
+- 可以使用 DeepSeek、SiliconFlow 或其他云端 OpenAI 兼容服务。
+- 云端模型不支持图片时，音频转写和文本笔记仍然可用，但不会利用板书、幻灯片和图表。
 - 转写可切换本地与云端。
-- `config.example.json` 是空白配置示例；留空的 API Key 字段会被忽略，不覆盖已保存 Key。
-
-Ollama 示例：Base URL 填写 `http://127.0.0.1:11434/v1`，模型填写已下载的视觉模型名，API Key 留空。
+- `config.example.json` 是系统默认配置示例；留空的 API Key 字段会被忽略，不覆盖已保存 Key。
 
 ## 本地 Whisper API
 
@@ -101,8 +100,18 @@ curl.exe http://127.0.0.1:9000/v1/audio/transcriptions ^
 
 ## 输出
 
-每次任务的输出位于 `output/<任务目录>/`，包括讲义、转写文本、章节时间戳、转写片段、关键帧及画面分析结果。
+每次任务的输出位于 `data/users/<用户目录>/workspace/output/<任务目录>/`，包括讲义、转写文本、章节时间戳、转写片段、关键帧及画面分析结果。
 
 本地配置、用户状态、输出文件和运行环境均已列入 `.gitignore`，不会被上传。
 
 详细操作和常见问题见 `使用说明.txt`。
+
+## 构建 Windows 本地整合包
+
+构建脚本会复用已有的 Python 运行时和 Whisper 模型，但不会复制旧用户数据、API Key、浏览器配置或视频。
+
+```powershell
+.\packaging\build-local.ps1 -Version 2.1.4
+```
+
+默认输出到 `D:\jiji-yijiang-releases\`，并生成 ZIP 与 SHA-256 校验文件。
