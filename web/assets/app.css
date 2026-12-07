@@ -1617,6 +1617,56 @@ input::placeholder {
   backdrop-filter: blur(2px);
 }
 
+.feedback-local-card {
+  width: min(400px, calc(100vw - 32px));
+}
+
+.feedback-qr-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 18px 16px;
+  background: var(--panel-soft);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  text-align: center;
+}
+
+.feedback-qr-image {
+  width: 220px;
+  height: 220px;
+  object-fit: contain;
+  padding: 10px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.feedback-qr-placeholder {
+  width: 220px;
+  min-height: 160px;
+  display: grid;
+  place-content: center;
+  gap: 6px;
+  padding: 14px;
+  color: var(--muted);
+  border: 1px dashed var(--line-strong);
+  border-radius: 10px;
+  font-size: 11px;
+}
+
+.feedback-qr-placeholder strong {
+  color: var(--text);
+  font-size: 12px;
+}
+
+.feedback-qr-tip {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
 @media (max-width: 900px) {
   body {
     overflow: auto;

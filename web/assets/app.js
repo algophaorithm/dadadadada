@@ -13,7 +13,12 @@
     openFeedback: $("#open-feedback"),
     feedbackDialog: $("#feedback-dialog"),
     feedbackForm: $("#feedback-form"),
+    feedbackLocalCard: $("#feedback-local-card"),
     closeFeedback: $("#close-feedback"),
+    closeFeedbackLocal: $("#close-feedback-local"),
+    closeFeedbackLocalFooter: $("#close-feedback-local-footer"),
+    feedbackQrImage: $("#feedback-qr-image"),
+    feedbackQrPlaceholder: $("#feedback-qr-placeholder"),
     cancelFeedback: $("#cancel-feedback"),
     feedbackQq: $("#feedback-qq"),
     feedbackContent: $("#feedback-content"),
@@ -703,9 +708,21 @@
 
   function openFeedbackDialog() {
     if (!dom.feedbackDialog) return;
-    clearFeedbackMessage();
+    const isLocalQrMode = Boolean(app.localDistribution && dom.feedbackLocalCard);
+    if (dom.feedbackForm) dom.feedbackForm.hidden = isLocalQrMode;
+    if (dom.feedbackLocalCard) dom.feedbackLocalCard.hidden = !isLocalQrMode;
+    if (isLocalQrMode && dom.feedbackQrImage && dom.feedbackQrImage.complete) {
+      const hasImage = dom.feedbackQrImage.naturalWidth > 0;
+      dom.feedbackQrImage.hidden = !hasImage;
+      if (dom.feedbackQrPlaceholder) dom.feedbackQrPlaceholder.hidden = hasImage;
+    }
+    if (!isLocalQrMode) {
+      clearFeedbackMessage();
+    }
     dom.feedbackDialog.showModal();
-    setTimeout(() => dom.feedbackQq?.focus(), 0);
+    if (!isLocalQrMode) {
+      setTimeout(() => dom.feedbackQq?.focus(), 0);
+    }
   }
 
   function readFileAsDataUrl(file) {
@@ -1995,6 +2012,16 @@
   function bindEvents() {
     dom.openFeedback.addEventListener("click", openFeedbackDialog);
     dom.closeFeedback.addEventListener("click", () => dom.feedbackDialog.close());
+    dom.closeFeedbackLocal?.addEventListener("click", () => dom.feedbackDialog.close());
+    dom.closeFeedbackLocalFooter?.addEventListener("click", () => dom.feedbackDialog.close());
+    dom.feedbackQrImage?.addEventListener("load", () => {
+      dom.feedbackQrImage.hidden = false;
+      if (dom.feedbackQrPlaceholder) dom.feedbackQrPlaceholder.hidden = true;
+    });
+    dom.feedbackQrImage?.addEventListener("error", () => {
+      dom.feedbackQrImage.hidden = true;
+      if (dom.feedbackQrPlaceholder) dom.feedbackQrPlaceholder.hidden = false;
+    });
     dom.cancelFeedback.addEventListener("click", () => dom.feedbackDialog.close());
     dom.feedbackForm.addEventListener("submit", submitFeedback);
     dom.feedbackContent.addEventListener("input", () => {
