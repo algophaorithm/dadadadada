@@ -412,6 +412,15 @@
         <span>视频 URL</span>
         <input id="video-url" type="url" placeholder="https://...">
       </label>
+      <section id="tongji-panel" hidden>
+        <strong>同济录课</strong>
+        <p id="tongji-status" role="status"></p>
+        <div>
+          <button class="secondary-button" type="button" id="tongji-login">打开同济登录窗口</button>
+          <button class="secondary-button" type="button" id="tongji-refresh">刷新登录状态</button>
+          <button class="secondary-button" type="button" id="tongji-logout" hidden>清除登录态</button>
+        </div>
+      </section>
       <footer>
         <button class="secondary-button" value="cancel">取消</button>
         <button id="use-url" class="primary-button" type="button">使用链接</button>

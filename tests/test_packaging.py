@@ -31,6 +31,10 @@ class PackagingTests(unittest.TestCase):
             ) as handle:
                 handle.write(b"cache")
 
+            profile = os.path.join(stage_root, "data", "browser-profiles", "tongji-look")
+            os.makedirs(profile)
+            with open(os.path.join(profile, "Cookies"), "wb") as handle:
+                handle.write(b"test")
             zip_path = os.path.join(tempdir, "package.zip")
             result = subprocess.run(
                 [sys.executable, helper, stage_root, zip_path],
@@ -41,6 +45,7 @@ class PackagingTests(unittest.TestCase):
 
             with zipfile.ZipFile(zip_path) as archive:
                 names = archive.namelist()
+                self.assertFalse(any("browser-profiles" in name for name in names))
                 guide = archive.getinfo("jiji-test/使用说明.txt")
 
         self.assertTrue(guide.flag_bits & 0x800)

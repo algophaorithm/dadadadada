@@ -2,6 +2,7 @@
 """Core lecture-to-notes pipeline for 济济一讲."""
 from __future__ import annotations
 
+import tongji
 import base64
 import glob
 import json
@@ -437,6 +438,21 @@ def build_video_segments(frames: list[dict], sample_interval: int) -> list[dict]
     return segments
 
 
+def _validate_tongji_video(path):
+    """优先用 ffprobe 检查音视频轨，精简运行时回退到内置 FFmpeg。"""
+    probe = shutil.which("ffprobe")
+    if probe:
+        result = subprocess.run([probe, "-v", "error", "-show_entries", "stream=codec_type",
+                                 "-of", "csv=p=0", path], capture_output=True)
+        valid = result.returncode == 0 and {b"audio", b"video"} <= set(result.stdout.splitlines())
+    else:
+        result = subprocess.run([ffmpeg_exe(), "-v", "error", "-i", path, "-map", "0:v:0",
+                                 "-map", "0:a:0", "-t", "1", "-f", "null", "-"], capture_output=True)
+        valid = result.returncode == 0
+    if not valid:
+        raise ValueError("同济录课文件无效或缺少音视频轨道，请重新选择课程。")
+
+
 def probe_duration(video_path: str) -> float:
     result = subprocess.run(
         [ffmpeg_exe(), "-hide_banner", "-i", video_path],
@@ -687,8 +703,12 @@ def acquire_source(
     workdir: str,
     log: Callable[[str], None],
     cancel_event: threading.Event | None = None,
+    tongji_media: dict | None = None,
 ) -> str:
     _raise_if_cancelled(cancel_event)
+    if tongji.is_tongji_look_url(source):
+        media = tongji_media or tongji.resolve_media(source)
+        return tongji.download(media, workdir, lambda: _raise_if_cancelled(cancel_event))
     if not is_url(source):
         if not os.path.isfile(source):
             raise FileNotFoundError(f"视频文件不存在：{source}")
@@ -755,9 +775,13 @@ def resolve_preview_streams(
     source: str,
     log: Callable[[str], None],
     cancel_event: threading.Event | None = None,
+    tongji_media: dict | None = None,
 ) -> dict | None:
     """Resolve a browser-friendly preview without waiting for the full download."""
     _raise_if_cancelled(cancel_event)
+    if tongji.is_tongji_look_url(source):
+        media = tongji_media or tongji.resolve_media(source)
+        return media
     if not is_url(source):
         return None
     if _bilibili_video_key(source):
@@ -2404,6 +2428,12 @@ def process_video(
     materials_text = str(request.get("materials_text") or "").strip()
 
     title = str(request.get("title") or "").strip()
+    media = None
+    if tongji.is_tongji_look_url(source):
+        progress(2, "解析同济录课")
+        media = tongji.resolve_media(source)
+        if title in ("", "远程录播课程", "录播课程"):
+            title = media["title"]
     if not title:
         title = os.path.splitext(os.path.basename(source))[0] if not is_url(source) else "录播课程"
     title = sanitize_name(title)
@@ -2425,7 +2455,7 @@ def process_video(
     log("任务工作区已创建")
     if is_url(source) and on_preview_ready:
         try:
-            preview = resolve_preview_streams(source, log, cancel_event)
+            preview = media or resolve_preview_streams(source, log, cancel_event)
             _raise_if_cancelled(cancel_event)
             if preview:
                 on_preview_ready(preview)
@@ -2434,7 +2464,11 @@ def process_video(
             raise
         except Exception as exc:
             log(f"预览流解析失败，仍会继续下载完整视频：{exc}")
-    video_path = acquire_source(source, workdir, log, cancel_event)
+    if media:
+        video_path = acquire_source(source, workdir, log, cancel_event, tongji_media=media)
+        _validate_tongji_video(video_path)
+    else:
+        video_path = acquire_source(source, workdir, log, cancel_event)
     _raise_if_cancelled(cancel_event)
     duration = probe_duration(video_path)
     progress(8, "视频已载入")

@@ -1879,3 +1879,13 @@ input::placeholder {
     transition: none !important;
   }
 }
+
+#tongji-panel {
+  padding: 14px;
+  border-radius: 12px;
+  background: rgba(49, 130, 113, .08);
+  font-size: 14px;
+}
+#tongji-panel p { margin: 6px 0 12px; line-height: 1.6; }
+#tongji-panel div { display: flex; flex-wrap: wrap; gap: 8px; }
+#tongji-panel button { font-size: 13px; padding: 6px 10px; }

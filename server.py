@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import materials
+import tongji
 import pipeline
 from multiuser import AppStore, SESSION_COOKIE
 
@@ -810,6 +811,25 @@ class Handler(BaseHTTPRequestHandler):
             )
         )
 
+    def _tongji_allowed(self):
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        return (LOCAL_DISTRIBUTION and self._direct_loopback()
+                and host.split(":")[0] in ("127.0.0.1", "localhost")
+                and (not origin or origin == "http://" + host)
+                and self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none"))
+
+    def _tongji_action(self, action):
+        if not self._tongji_allowed():
+            self.send_json({"error": "同济录课仅限本地桌面版使用。"}, 403)
+            return
+        try:
+            self.send_json(action())
+        except tongji.TongjiError as exc:
+            self.send_json({"error": str(exc), "code": exc.code}, 400)
+        except Exception:
+            self.send_json({"error": "无法连接同济专用 Edge，请关闭专用窗口后重试。"}, 500)
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
@@ -823,6 +843,8 @@ class Handler(BaseHTTPRequestHandler):
             }
             if not public_path:
                 self.ensure_session()
+            if path == "/api/tongji/status":
+                return self._tongji_action(tongji.get_login_status)
             if path == "/admin":
                 self.serve_static(os.path.join(WEB_DIR, "admin.html"))
             elif path in {"/", "/index.html"}:
@@ -1071,6 +1093,9 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             payload = self.read_json()
+            if path in ("/api/tongji/login", "/api/tongji/logout"):
+                return self._tongji_action(tongji.launch_login_browser if path.endswith("/login")
+                                           else tongji.clear_login_session)
             if path == "/api/select-video":
                 self.send_json(
                     {"error": "网页模式不支持打开服务器本机文件，请直接上传视频"},
@@ -1082,6 +1107,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("没有选择视频")
                 if not pipeline.is_url(source):
                     raise ValueError("网页模式只接受视频 URL，请使用上传按钮")
+                if tongji.is_tongji_look_url(source):
+                    if not self._tongji_allowed():
+                        return self.send_json({"error": "同济录课仅限本地桌面版使用。"}, 403)
+                    source = tongji.canonical_url(source)
+                    if not tongji.get_login_status()["logged_in"]:
+                        raise ValueError("请先打开同济登录窗口，完成登录后刷新状态。")
                 title = str(payload.get("title") or "").strip()
                 if not title:
                     title = "远程录播课程"
@@ -1101,6 +1132,8 @@ class Handler(BaseHTTPRequestHandler):
                 source = state["source"]
                 if not source:
                     raise ValueError("请先选择视频")
+                if tongji.is_tongji_look_url(source) and not self._tongji_allowed():
+                    return self.send_json({"error": "同济录课仅限本地桌面版使用。"}, 403)
                 resolved_config = STORE.resolve_config(self.principal_id)
                 request = {
                     "source": source,
@@ -1304,14 +1337,18 @@ class Handler(BaseHTTPRequestHandler):
                 url,
                 headers=headers,
                 stream=not head_only,
-                allow_redirects=True,
+                allow_redirects=not preview.get("tongji"),
                 timeout=(10, 90),
             )
         except requests.RequestException as exc:
-            self.send_error(HTTPStatus.BAD_GATEWAY, str(exc))
+            self.send_error(HTTPStatus.BAD_GATEWAY, "Preview unavailable" if preview.get("tongji") else str(exc))
             return
 
         try:
+            if preview.get("tongji") and (upstream.status_code not in (200, 206)
+                    or not upstream.headers.get("Content-Type", "").lower().startswith("video/mp4")):
+                self.send_error(HTTPStatus.BAD_GATEWAY, "Preview unavailable")
+                return
             if upstream.status_code >= 400:
                 self.send_error(upstream.status_code)
                 return

@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "2.1.4",
+    [string]$Version = "2.1.6",
     [string]$RuntimeSource = "D:\jiji-yijiang-local-2.0.0\jiji-yijiang-local-2.0.0",
     [string]$OutputRoot = "D:\jiji-yijiang-releases",
     [switch]$SkipArchive
@@ -36,6 +36,7 @@ New-Item -ItemType Directory -Path $stageRoot | Out-Null
 $sourceFiles = @(
     "server.py",
     "pipeline.py",
+    "tongji.py",
     "vision.py",
     "transcribe_local.py",
     "whisper_api.py",
@@ -44,6 +45,7 @@ $sourceFiles = @(
     "l2h.py",
     "launcher.pyw",
     "requirements.txt",
+    "CHANGELOG.md",
     "start.bat",
     "start-whisper-api.bat",
     "config.example.json",

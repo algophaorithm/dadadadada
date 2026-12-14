@@ -1681,6 +1681,75 @@
     }
   }
 
+  const tongjiPanel = $("#tongji-panel");
+  let tongjiRequest = 0;
+  let tongjiTimer;
+  let tongjiDeadline = 0;
+
+  function stopTongjiPolling() {
+    clearTimeout(tongjiTimer);
+    tongjiDeadline = 0;
+    ++tongjiRequest;
+  }
+
+  dom.sourceDialog.addEventListener("close", stopTongjiPolling);
+
+  async function updateTongji(action = "status", manual = false) {
+    clearTimeout(tongjiTimer);
+    if (action !== "status") tongjiDeadline = 0;
+    const refresh = $("#tongji-refresh");
+    if (manual) refresh.disabled = true;
+    const seq = ++tongjiRequest;
+    const status = $("#tongji-status");
+    if (!tongjiDeadline || manual) status.textContent = "正在连接同济专用 Edge…";
+    try {
+      const result = await requestJson("/api/tongji/" + action,
+        action === "status" ? {} : { method: "POST", body: "{}" });
+      if (seq !== tongjiRequest) return;
+      if (result.opened) tongjiDeadline = Date.now() + 120000;
+      if (result.logged_in) {
+        if (tongjiDeadline && !manual) showToast("同济录课登录成功", "success");
+        tongjiDeadline = 0;
+      }
+      $("#tongji-logout").hidden = !result.logged_in;
+      status.textContent = result.opened || (tongjiDeadline && !manual)
+        ? "请在专用 Edge 中手动登录。"
+        : result.logged_in ? "已登录，可导入允许导出的 MP4 录课。"
+          : "未登录。请在专用 Edge 中登录同济账号，然后刷新状态。";
+      if (manual) {
+        status.textContent += "（已刷新 " + new Date().toLocaleTimeString() + "）";
+        showToast(result.logged_in ? "已检测到同济录播登录状态" :
+          "尚未检测到同济登录，请先在专用 Edge 中完成登录", result.logged_in ? "success" : "error");
+      }
+    } catch (error) {
+      if (seq === tongjiRequest) {
+        status.textContent = error.message;
+        if (manual) showToast(error.message, "error");
+      }
+    } finally {
+      if (manual) refresh.disabled = false;
+      if (seq === tongjiRequest && tongjiDeadline) {
+        if (Date.now() + 2000 <= tongjiDeadline && dom.sourceDialog.open && !tongjiPanel.hidden) {
+          tongjiTimer = setTimeout(() => updateTongji(), 2000);
+        } else {
+          tongjiDeadline = 0;
+          status.textContent = "自动检测已结束，完成登录后请手动刷新状态。";
+        }
+      }
+    }
+  }
+
+  function showTongjiPanel() {
+    let visible = false;
+    try {
+      visible = app.localDistribution &&
+        new URL(dom.videoUrl.value.trim()).hostname === "look.tongji.edu.cn";
+    } catch {}
+    if (visible && tongjiPanel.hidden) updateTongji();
+    if (!visible) stopTongjiPolling();
+    tongjiPanel.hidden = !visible;
+  }
+
   async function useVideoUrl() {
     const url = dom.videoUrl.value.trim();
     if (!url) {
@@ -1693,6 +1762,7 @@
       const opened = await openVideo({ url });
       dom.sourceDialog.close();
       dom.videoUrl.value = "";
+      showTongjiPanel();
       if (opened.processStarted) {
         showToast("视频链接已加入，正在自动下载并生成课程笔记", "success");
       }
@@ -2071,6 +2141,10 @@
     dom.localVideoInput.addEventListener("change", () => {
       uploadLocalVideo(dom.localVideoInput.files?.[0]);
     });
+    dom.videoUrl.addEventListener("input", showTongjiPanel);
+    $("#tongji-login").addEventListener("click", () => updateTongji("login"));
+    $("#tongji-refresh").addEventListener("click", () => updateTongji("status", true));
+    $("#tongji-logout").addEventListener("click", () => updateTongji("logout"));
     dom.useUrl.addEventListener("click", useVideoUrl);
     dom.videoUrl.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {

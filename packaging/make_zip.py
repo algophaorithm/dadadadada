@@ -5,7 +5,7 @@ import sys
 import zipfile
 
 
-EXCLUDED_DIRS = {"__pycache__", ".git", ".pytest_cache"}
+EXCLUDED_DIRS = {"__pycache__", ".git", ".pytest_cache", "browser-profiles"}
 EXCLUDED_SUFFIXES = (".pyc", ".pyo")
 
 

@@ -111,7 +111,7 @@ curl.exe http://127.0.0.1:9000/v1/audio/transcriptions ^
 构建脚本会复用已有的 Python 运行时和 Whisper 模型，但不会复制旧用户数据、API Key、浏览器配置或视频。
 
 ```powershell
-.\packaging\build-local.ps1 -Version 2.1.4
+.\packaging\build-local.ps1 -Version 2.1.6
 ```
 
 默认输出到 `D:\jiji-yijiang-releases\`，并生成 ZIP 与 SHA-256 校验文件。

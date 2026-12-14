@@ -64,8 +64,19 @@ try {
   await waitForServer();
   browser = await chromium.launch({ executablePath: edge, headless: true });
   const page = await browser.newPage();
+  let loggedIn = false;
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
+    if (url.pathname.startsWith("/api/tongji/")) {
+      if (url.pathname.endsWith("/login")) {
+        loggedIn = true;
+        await route.fulfill(json({ opened: true }));
+      } else {
+        if (url.pathname.endsWith("/logout")) loggedIn = false;
+        await route.fulfill(json({ logged_in: loggedIn }));
+      }
+      return;
+    }
     if (url.pathname === "/api/state") {
       await route.fulfill(
         json({
@@ -113,6 +124,22 @@ try {
   });
 
   await page.goto(baseUrl, { waitUntil: "networkidle" });
+  await page.locator("#empty-open-video").click();
+  const input = page.locator("#video-url");
+  await input.fill("https://look.tongji.edu.cn/livingroom?course_id=1&sub_id=2");
+  const status = page.locator("#tongji-status");
+  await status.filter({ hasText: "未登录" }).waitFor();
+  await page.locator("#tongji-login").click();
+  await status.filter({ hasText: "手动登录" }).waitFor();
+  await status.filter({ hasText: "已登录" }).waitFor({ timeout: 8000 });
+  await page.locator("#tongji-refresh").click();
+  await status.filter({ hasText: "已登录" }).waitFor();
+  await page.locator("#tongji-logout").click();
+  await status.filter({ hasText: "未登录" }).waitFor();
+  await input.fill("https://example.org/video.mp4");
+  if (await page.locator("#tongji-panel").isVisible()) throw new Error("同济状态区未隐藏");
+  await page.keyboard.press("Escape");
+  console.log("PASS: 同济链接识别、登录、刷新、清除与切换");
   await page.locator("#api-toggle").click();
 
   if (!(await page.locator("#llm-mode-field").isHidden())) {
