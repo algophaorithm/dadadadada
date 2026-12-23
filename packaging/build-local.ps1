@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "2.1.6",
+    [string]$Version = "2.1.7",
     [string]$RuntimeSource = "D:\jiji-yijiang-local-2.0.0\jiji-yijiang-local-2.0.0",
     [string]$OutputRoot = "D:\jiji-yijiang-releases",
     [switch]$SkipArchive

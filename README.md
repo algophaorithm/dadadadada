@@ -4,7 +4,7 @@
 
 ## 功能
 
-- 支持解析的网站可边下载边播放，完整视频下载后保留进度切换到本地文件。
+- 支持解析的网站可边下载边播放，后台下载用于 AI 处理。下载完成后继续使用远程预览，并可在远程失效时切换到本地文件。
 - 先分析课程知识主线，再按自然章节生成时间戳，不按固定段落堆砌标记。
 - 生成 Markdown、HTML 和 PDF 讲义，支持围绕当前课程提问。
 - 文本与画面理解共用一套云端 OpenAI 兼容 API；不支持图片的模型会自动退回纯转写笔记。
@@ -111,7 +111,7 @@ curl.exe http://127.0.0.1:9000/v1/audio/transcriptions ^
 构建脚本会复用已有的 Python 运行时和 Whisper 模型，但不会复制旧用户数据、API Key、浏览器配置或视频。
 
 ```powershell
-.\packaging\build-local.ps1 -Version 2.1.6
+.\packaging\build-local.ps1 -Version 2.1.7
 ```
 
 默认输出到 `D:\jiji-yijiang-releases\`，并生成 ZIP 与 SHA-256 校验文件。
