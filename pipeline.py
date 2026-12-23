@@ -481,6 +481,22 @@ _BILIBILI_STREAM_HEADERS = {
     "Referer": "https://www.bilibili.com/",
 }
 
+_BILIBILI_QUALITY_LABELS = {
+    127: "8K",
+    126: "杜比视界",
+    125: "HDR",
+    120: "4K",
+    116: "1080P60",
+    112: "1080P+",
+    80: "1080P",
+    74: "720P60",
+    64: "720P",
+    32: "480P",
+    16: "360P",
+    6: "240P",
+    5: "144P",
+}
+
 
 def _bilibili_video_key(source: str) -> tuple[str, int] | None:
     parsed = urlparse(source)
@@ -496,6 +512,62 @@ def _bilibili_video_key(source: str) -> tuple[str, int] | None:
 
 def _bilibili_stream_url(item: dict) -> str:
     return str(item.get("baseUrl") or item.get("base_url") or item.get("url") or "")
+
+
+def _quality_id(label: str, height: int, used: set[str]) -> str:
+    if height > 0:
+        base = f"h{height}"
+    else:
+        base = re.sub(r"[^a-z0-9]+", "-", str(label or "source").lower()).strip("-") or "source"
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
+
+
+def _quality_label(height: int, fallback: str = "") -> str:
+    return f"{int(height)}p" if int(height or 0) > 0 else str(fallback or "原画")
+
+
+def _finalize_preview(preview: dict | None, source: str) -> dict | None:
+    if not preview:
+        return preview
+    preview["source"] = source
+    if not preview.get("qualities"):
+        audio_url = str(preview.get("audio_url") or "")
+        headers = dict(preview.get("headers") or {})
+        preview["qualities"] = [{
+            "id": "source",
+            "label": "原画",
+            "height": 0,
+            "video_url": str(preview.get("video_url") or ""),
+            "audio_url": audio_url,
+            "headers": headers,
+            "audio_headers": dict(preview.get("audio_headers") or headers),
+        }]
+        preview["selected_quality"] = "source"
+    elif not preview.get("selected_quality"):
+        preview["selected_quality"] = str(preview["qualities"][0].get("id") or "source")
+    return preview
+
+
+def _best_compact_quality(qualities: list[dict]) -> dict:
+    compact = [
+        item
+        for item in qualities
+        if 0 < int(item.get("height") or 0) <= 720
+    ]
+    return max(
+        compact or qualities,
+        key=lambda item: (
+            int(item.get("_rank") or 0),
+            int(item.get("height") or 0),
+            float(item.get("_bandwidth") or 0),
+        ),
+    )
 
 
 def _resolve_bilibili_streams(source: str) -> dict | None:
@@ -563,27 +635,61 @@ def _resolve_bilibili_streams(source: str) -> dict | None:
                 for item in video_items
                 if int(item.get("codecid") or 0) == 7
             ]
-            compact_items = [
-                item
-                for item in avc_items
-                if 0 < int(item.get("height") or 0) <= 720
-            ]
-            video_item = max(
-                compact_items or avc_items or video_items,
-                key=lambda item: int(item.get("bandwidth") or 0),
-            )
+            browser_items = avc_items or video_items
+            grouped: dict[tuple[str, int], dict] = {}
+            for item in browser_items:
+                height = int(item.get("height") or 0)
+                quality_number = int(item.get("id") or 0)
+                key = ("height", height) if height > 0 else ("quality", quality_number)
+                current = grouped.get(key)
+                if current is None or int(item.get("bandwidth") or 0) > int(
+                    current.get("bandwidth") or 0
+                ):
+                    grouped[key] = item
             audio_item = max(
                 audio_items,
                 key=lambda item: int(item.get("bandwidth") or 0),
             )
-            return {
-                "video_url": _bilibili_stream_url(video_item),
-                "audio_url": _bilibili_stream_url(audio_item),
-                "headers": dict(_BILIBILI_STREAM_HEADERS),
-                "audio_headers": dict(_BILIBILI_STREAM_HEADERS),
+            used_ids: set[str] = set()
+            qualities = []
+            for item in sorted(
+                grouped.values(),
+                key=lambda value: (
+                    int(value.get("height") or 0),
+                    int(value.get("bandwidth") or 0),
+                ),
+                reverse=True,
+            ):
+                height = int(item.get("height") or 0)
+                fallback = _BILIBILI_QUALITY_LABELS.get(
+                    int(item.get("id") or 0), "原画"
+                )
+                label = _quality_label(height, fallback)
+                qualities.append({
+                    "id": _quality_id(label, height, used_ids),
+                    "label": label,
+                    "height": height,
+                    "video_url": _bilibili_stream_url(item),
+                    "audio_url": _bilibili_stream_url(audio_item),
+                    "headers": dict(_BILIBILI_STREAM_HEADERS),
+                    "audio_headers": dict(_BILIBILI_STREAM_HEADERS),
+                    "_bandwidth": int(item.get("bandwidth") or 0),
+                    "_rank": 3 if int(item.get("codecid") or 0) == 7 else 1,
+                })
+            selected = _best_compact_quality(qualities)
+            for quality in qualities:
+                quality.pop("_bandwidth", None)
+                quality.pop("_rank", None)
+            return _finalize_preview({
+                "qualities": qualities,
+                "selected_quality": selected["id"],
+                "video_url": selected["video_url"],
+                "audio_url": selected["audio_url"],
+                "headers": dict(selected["headers"]),
+                "audio_headers": dict(selected["audio_headers"]),
                 "title": str(video.get("title") or ""),
                 "duration": float(video.get("duration") or 0),
-            }
+            }, source)
 
         durl_items = [
             item
@@ -591,13 +697,13 @@ def _resolve_bilibili_streams(source: str) -> dict | None:
             if _bilibili_stream_url(item)
         ]
         if len(durl_items) == 1:
-            return {
+            return _finalize_preview({
                 "video_url": _bilibili_stream_url(durl_items[0]),
                 "audio_url": "",
                 "headers": dict(_BILIBILI_STREAM_HEADERS),
                 "title": str(video.get("title") or ""),
                 "duration": float(video.get("duration") or 0),
-            }
+            }, source)
 
     return None
 
@@ -781,7 +887,7 @@ def resolve_preview_streams(
     _raise_if_cancelled(cancel_event)
     if tongji.is_tongji_look_url(source):
         media = tongji_media or tongji.resolve_media(source)
-        return media
+        return _finalize_preview(media, source)
     if not is_url(source):
         return None
     if _bilibili_video_key(source):
@@ -816,48 +922,132 @@ def resolve_preview_streams(
         for item in (info.get("formats") or [])
         if item.get("url") and str(item.get("protocol") or "").startswith("http")
     ]
+
+    def has_video(item: dict) -> bool:
+        return str(item.get("vcodec") or "") not in ("", "none")
+
+    def has_audio(item: dict) -> bool:
+        return str(item.get("acodec") or "") not in ("", "none")
+
     combined = [
         item
         for item in formats
-        if item.get("vcodec") not in (None, "none")
-        and item.get("acodec") not in (None, "none")
+        if has_video(item) and has_audio(item)
     ]
-    if combined:
-        selected = max(combined, key=lambda item: float(item.get("tbr") or 0))
-        return {
-            "video_url": selected["url"],
-            "audio_url": "",
-            "headers": _preview_headers(info, selected),
-        }
-
     videos = [
         item
         for item in formats
-        if item.get("vcodec") not in (None, "none") and item.get("acodec") == "none"
+        if has_video(item) and not has_audio(item)
     ]
     audios = [
         item
         for item in formats
-        if item.get("acodec") not in (None, "none") and item.get("vcodec") == "none"
+        if has_audio(item) and not has_video(item)
     ]
-    if not videos or not audios:
+    audio = max(
+        audios,
+        key=lambda item: float(item.get("tbr") or item.get("abr") or 0),
+        default=None,
+    )
+
+    candidates: list[tuple[dict, dict | None]] = [
+        (item, None)
+        for item in combined
+    ] + [
+        (item, audio)
+        for item in videos
+        if audio is not None
+    ]
+    if not candidates:
         return None
 
-    def video_score(item: dict) -> tuple[int, int, float]:
+    def codec_rank(item: dict) -> int:
         codec = str(item.get("vcodec") or "")
-        height = int(item.get("height") or 0)
-        codec_rank = 2 if codec.startswith("avc1") else 1 if codec.startswith("hev1") else 0
-        height_rank = height if 0 < height <= 720 else 0
-        return (codec_rank, height_rank, float(item.get("tbr") or 0))
+        if codec.startswith("avc1"):
+            return 4
+        if codec.startswith(("vp9", "vp09")):
+            return 3
+        if codec.startswith("av01"):
+            return 2
+        if codec.startswith(("hev1", "hvc1")):
+            return 1
+        return 0
 
-    video = max(videos, key=video_score)
-    audio = max(audios, key=lambda item: float(item.get("tbr") or 0))
-    return {
-        "video_url": video["url"],
-        "audio_url": audio["url"],
-        "headers": _preview_headers(info, video),
-        "audio_headers": _preview_headers(info, audio),
-    }
+    def format_height(item: dict) -> int:
+        height = int(item.get("height") or 0)
+        if height > 0:
+            return height
+        for value in (item.get("format_note"), item.get("resolution")):
+            match = re.search(r"(?:^|\D)(\d{3,4})p", str(value or ""), re.IGNORECASE)
+            if match:
+                return int(match.group(1))
+            match = re.search(r"\d+\s*x\s*(\d{3,4})", str(value or ""), re.IGNORECASE)
+            if match:
+                return int(match.group(1))
+        return 0
+
+    grouped: dict[str, tuple[dict, dict | None]] = {}
+    for item, external_audio in candidates:
+        height = format_height(item) or int(info.get("height") or 0)
+        key = f"height:{height}" if height > 0 else (
+            "format:" + str(item.get("format_id") or item.get("url"))
+        )
+        current = grouped.get(key)
+
+        def candidate_score(candidate: tuple[dict, dict | None]) -> tuple[int, int, float]:
+            video, used_audio = candidate
+            return (
+                codec_rank(video),
+                0 if used_audio is not None else 1,
+                float(video.get("tbr") or 0),
+            )
+
+        if current is None or candidate_score((item, external_audio)) > candidate_score(current):
+            grouped[key] = (item, external_audio)
+
+    used_ids: set[str] = set()
+    qualities = []
+    for item, external_audio in sorted(
+        grouped.values(),
+        key=lambda candidate: (
+            format_height(candidate[0]) or int(info.get("height") or 0),
+            int(codec_rank(candidate[0])),
+            float(candidate[0].get("tbr") or 0),
+        ),
+        reverse=True,
+    ):
+        height = format_height(item) or int(info.get("height") or 0)
+        fallback = str(
+            item.get("format_note")
+            or item.get("format_id")
+            or "原画"
+        )
+        label = _quality_label(height, fallback)
+        video_headers = _preview_headers(info, item)
+        audio_headers = _preview_headers(info, external_audio) if external_audio else video_headers
+        qualities.append({
+            "id": _quality_id(label, height, used_ids),
+            "label": label,
+            "height": height,
+            "video_url": str(item["url"]),
+            "audio_url": str(external_audio["url"]) if external_audio else "",
+            "headers": video_headers,
+            "audio_headers": audio_headers,
+            "_bandwidth": float(item.get("tbr") or 0),
+            "_rank": int(codec_rank(item)),
+        })
+    selected = _best_compact_quality(qualities)
+    for quality in qualities:
+        quality.pop("_bandwidth", None)
+        quality.pop("_rank", None)
+    return _finalize_preview({
+        "qualities": qualities,
+        "selected_quality": selected["id"],
+        "video_url": selected["video_url"],
+        "audio_url": selected["audio_url"],
+        "headers": dict(selected["headers"]),
+        "audio_headers": dict(selected["audio_headers"]),
+    }, source)
 
 
 def split_audio(
@@ -2456,6 +2646,7 @@ def process_video(
     if is_url(source) and on_preview_ready:
         try:
             preview = media or resolve_preview_streams(source, log, cancel_event)
+            preview = _finalize_preview(preview, source)
             _raise_if_cancelled(cancel_event)
             if preview:
                 on_preview_ready(preview)

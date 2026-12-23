@@ -3,6 +3,10 @@
 
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+  const PREVIEW_STREAM_URL = "/api/video/preview";
+  const PREVIEW_AUDIO_URL = "/api/video/preview-audio";
+  const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 1.75, 2];
+  const REMOTE_STABLE_PLAY_MS = 5000;
 
   const dom = {
     video: $("#video-player"),
@@ -55,7 +59,15 @@
     seek: $("#seek"),
     volume: $("#volume"),
     muteToggle: $("#mute-toggle"),
+    qualitySelect: $("#quality-select"),
+    playbackRate: $("#playback-rate"),
     fullscreen: $("#fullscreen"),
+    videoFailure: $("#video-failure"),
+    videoFailureTitle: $("#video-failure-title"),
+    videoFailureMessage: $("#video-failure-message"),
+    videoFailurePrimary: $("#video-failure-primary"),
+    videoFailureSecondary: $("#video-failure-secondary"),
+    videoFailureClose: $("#video-failure-close"),
     timestampList: $("#timestamp-list"),
     timestampEmpty: $("#timestamp-empty"),
     timestampCount: $("#timestamp-count"),
@@ -122,12 +134,36 @@
     discoveredModels: [],
     liveWorkdir: "",
     lastLiveRefresh: 0,
+    pollSeq: 0,
+    pollJobId: "",
     videoRetryCount: 0,
     videoRetryTimer: null,
+    videoStallTimer: null,
     previewAudio: null,
     userMuted: false,
     userVolume: 1,
     pendingResume: null,
+    playback: {
+      rate: 1,
+      quality: "",
+      mode: "",
+      kind: "",
+      revision: 0,
+      generation: 0,
+      refreshSeq: 0,
+      resourceToken: 0,
+      resourceStarted: false,
+      resourceController: null,
+      activeResource: null,
+      audioResourceToken: 0,
+      remoteHandled: false,
+      refreshing: false,
+      failureMode: "",
+      failureDetail: "",
+      failureGeneration: 0,
+      stableTimer: null,
+      activeConfig: null,
+    },
     feedbackImages: [],
     materials: [],
     materialsUploading: false,
@@ -793,7 +829,10 @@
       data = {};
     }
     if (!response.ok) {
-      throw new Error(data.error || `请求失败（${response.status}）`);
+      const error = new Error(data.error || `请求失败（${response.status}）`);
+      error.code = data.code || "";
+      error.status = response.status;
+      throw error;
     }
     return data;
   }
@@ -892,6 +931,325 @@
     applyVolume(app.userVolume);
   }
 
+  function applyPlaybackRate(value) {
+    const numeric = Number(value);
+    const rate = PLAYBACK_RATES.includes(numeric) ? numeric : 1;
+    app.playback.rate = rate;
+    for (const media of [dom.video, app.previewAudio]) {
+      if (!media) continue;
+      media.defaultPlaybackRate = rate;
+      media.playbackRate = rate;
+      try {
+        media.preservesPitch = true;
+      } catch {
+        // Browsers without Web Audio pitch preservation ignore this flag.
+      }
+    }
+    if (dom.playbackRate) dom.playbackRate.value = String(rate);
+  }
+
+  function qualityOptions(video) {
+    const raw = Array.isArray(video?.qualities) ? video.qualities : [];
+    const options = raw
+      .filter((item) => item && item.id)
+      .map((item) => ({
+        id: String(item.id),
+        label: String(item.label || "原画"),
+        height: Number(item.height) || 0,
+        has_separate_audio:
+          typeof item.has_separate_audio === "boolean"
+            ? item.has_separate_audio
+            : null,
+      }));
+    if (options.length) return options;
+    return [{ id: "source", label: "原画", height: 0, has_separate_audio: null }];
+  }
+
+  function selectedQualityOption(video) {
+    const options = qualityOptions(video);
+    return (
+      options.find((item) => item.id === app.playback.quality) ||
+      options.find((item) => item.id === String(video?.selected_quality || "")) ||
+      options[0]
+    );
+  }
+
+  function previewAudioSourceUrl(video) {
+    const selected = selectedQualityOption(video);
+    if (selected?.has_separate_audio === false) return "";
+    if (selected?.has_separate_audio === true) {
+      return (
+        String(video?.preview_audio_url || video?.audio_stream_url || "") ||
+        PREVIEW_AUDIO_URL
+      );
+    }
+    return String(video?.preview_audio_url || video?.audio_stream_url || "");
+  }
+
+  function isRemoteVideo(video) {
+    return (
+      video?.kind === "remote" ||
+      video?.kind === "tongji" ||
+      String(video?.stream_url || "").startsWith(PREVIEW_STREAM_URL)
+    );
+  }
+
+  function hasUsableRemotePreview(video) {
+    return (
+      isRemoteVideo(video) &&
+      Boolean(video?.stream_url) &&
+      Boolean(
+        video?.available ||
+        (Array.isArray(video?.qualities) && video.qualities.length > 0),
+      )
+    );
+  }
+
+  function localPlaybackConfig(video) {
+    return {
+      ...(video || {}),
+      available: true,
+      remote: false,
+      stream_url:
+        String(video?.local_stream_url || "") ||
+        (isRemoteVideo(video) ? "/api/video/stream" : String(video?.stream_url || "")),
+      preview_audio_url: "",
+      version:
+        String(video?.local_version || "") ||
+        (isRemoteVideo(video) ? "" : String(video?.version || "")),
+      qualities: [
+        { id: "source", label: "原画", height: 0, has_separate_audio: false },
+      ],
+      selected_quality: "source",
+      kind: "local",
+      local_ready: true,
+    };
+  }
+
+  function remotePlaybackConfig(video) {
+    const options = qualityOptions(video);
+    if (!options.some((item) => item.id === app.playback.quality)) {
+      const preferred = String(video?.selected_quality || "");
+      app.playback.quality = options.some((item) => item.id === preferred)
+        ? preferred
+        : options[0].id;
+    }
+    return {
+      ...(video || {}),
+      available: true,
+      remote: true,
+      stream_url: PREVIEW_STREAM_URL,
+      preview_audio_url: previewAudioSourceUrl(video),
+      qualities: options,
+      selected_quality: app.playback.quality,
+      kind: video?.kind === "tongji" ? "tongji" : "remote",
+    };
+  }
+
+  function selectActivePlayback(video) {
+    if (!video) return null;
+    const remoteAvailable = hasUsableRemotePreview(video);
+    if (remoteAvailable && (app.playback.mode !== "local" || !video.local_ready)) {
+      return remotePlaybackConfig(video);
+    }
+    if (video.local_ready) return localPlaybackConfig(video);
+    if (video.available && video.stream_url) {
+      return isRemoteVideo(video)
+        ? remotePlaybackConfig(video)
+        : localPlaybackConfig(video);
+    }
+    return null;
+  }
+
+  function renderPlaybackOptions(video) {
+    if (!dom.qualitySelect) return;
+    const options = qualityOptions(video);
+    const selected = qualityOptions(video).some(
+      (item) => item.id === app.playback.quality,
+    )
+      ? app.playback.quality
+      : String(video?.selected_quality || options[0].id);
+    app.playback.quality = options.some((item) => item.id === selected)
+      ? selected
+      : options[0].id;
+    dom.qualitySelect.replaceChildren(
+      ...options.map((item) => {
+        const option = document.createElement("option");
+        option.value = item.id;
+        option.textContent = item.label;
+        return option;
+      }),
+    );
+    dom.qualitySelect.value = app.playback.quality;
+    dom.qualitySelect.disabled = options.length <= 1 || video?.kind === "local";
+    dom.qualitySelect.title =
+      options.length > 1
+        ? "切换清晰度"
+        : `${options[0].label}（仅此清晰度）`;
+    dom.qualitySelect.setAttribute("aria-label", dom.qualitySelect.title);
+    applyPlaybackRate(app.playback.rate);
+  }
+
+  function updateSingleQualityLabelFromMedia() {
+    if (!dom.qualitySelect || dom.qualitySelect.options.length !== 1) return;
+    if (!["remote", "tongji"].includes(app.playback.kind)) return;
+    const height = Math.round(Number(dom.video.videoHeight) || 0);
+    if (height <= 0) return;
+    const label = `${height}p`;
+    const option = dom.qualitySelect.options[0];
+    if (option.textContent !== label) option.textContent = label;
+    dom.qualitySelect.title = `${label}（仅此清晰度）`;
+    dom.qualitySelect.setAttribute("aria-label", dom.qualitySelect.title);
+  }
+
+  function hideVideoFailureDom() {
+    if (!dom.videoFailure) return;
+    dom.videoFailure.hidden = true;
+    dom.videoFailurePrimary.onclick = null;
+    dom.videoFailureSecondary.onclick = null;
+  }
+
+  function clearVideoFailure() {
+    app.playback.failureMode = "";
+    app.playback.failureDetail = "";
+    app.playback.failureGeneration = 0;
+    hideVideoFailureDom();
+  }
+
+  function showVideoFailure({
+    title = "远程视频暂时无法播放",
+    message = "",
+    primaryLabel = "",
+    primaryAction = null,
+    secondaryLabel = "",
+    secondaryAction = null,
+    closeable = true,
+  } = {}) {
+    if (!dom.videoFailure) return;
+    setText(dom.videoFailureTitle, title);
+    setText(dom.videoFailureMessage, message);
+    dom.videoFailurePrimary.hidden = !primaryLabel;
+    dom.videoFailurePrimary.disabled = false;
+    setText(dom.videoFailurePrimary, primaryLabel);
+    dom.videoFailurePrimary.onclick = primaryAction;
+    dom.videoFailureSecondary.hidden = !secondaryLabel;
+    dom.videoFailureSecondary.disabled = false;
+    setText(dom.videoFailureSecondary, secondaryLabel);
+    dom.videoFailureSecondary.onclick = secondaryAction;
+    dom.videoFailureClose.hidden = !closeable;
+    dom.videoFailure.hidden = false;
+  }
+
+  function renderVideoFailure() {
+    const mode = app.playback.failureMode;
+    const generation = app.playback.failureGeneration;
+    if (!mode || generation !== app.playback.generation) {
+      hideVideoFailureDom();
+      return;
+    }
+    const localReady = Boolean(app.state?.video?.local_ready);
+    const fallbackLabel = localReady ? "使用本地文件" : "";
+    const fallbackAction = localReady
+      ? () => switchToLocalFallback(generation)
+      : null;
+    const detail = app.playback.failureDetail;
+    dom.videoFailureClose.onclick = null;
+
+    if (mode === "remote_recovering") {
+      showVideoFailure({
+        title: "正在恢复远程播放",
+        message:
+          detail ||
+          "远程播放地址可能已经失效，正在自动重新解析。本地下载和 AI 处理不受影响。",
+        secondaryLabel: fallbackLabel,
+        secondaryAction: fallbackAction,
+        closeable: false,
+      });
+      return;
+    }
+    if (mode === "tongji_relogin") {
+      showVideoFailure({
+        title: "等待同济登录",
+        message:
+          detail ||
+          "请在打开的专用 Edge 窗口中完成登录，登录成功后会自动恢复播放。",
+        secondaryLabel: fallbackLabel,
+        secondaryAction: fallbackAction,
+        closeable: false,
+      });
+      return;
+    }
+    if (mode === "tongji_expired") {
+      showVideoFailure({
+        title: "登录状态可能已过期",
+        message:
+          detail ||
+          (localReady
+            ? "同济录课地址已失效。重新登录后会自动恢复当前清晰度、播放位置和倍速，也可以先切换本地文件继续观看。"
+            : "同济录课地址已失效。请重新登录，成功后会自动恢复当前清晰度、播放位置和倍速。"),
+        primaryLabel: "重新登录",
+        primaryAction: () => reloginTongjiForPlayback(generation),
+        secondaryLabel: fallbackLabel,
+        secondaryAction: fallbackAction,
+        closeable: true,
+      });
+    } else {
+      showVideoFailure({
+        title: "远程播放地址已失效",
+        message:
+          detail ||
+          (localReady
+            ? "远程播放地址已经失效。可以重新解析远程地址，或直接使用已经下载好的本地文件继续观看。"
+            : "远程播放地址已经失效，请重新打开课程链接。"),
+        primaryLabel: localReady ? "重试远程播放" : "重新打开链接",
+        primaryAction: localReady
+          ? () => retryRemoteFromPrompt(generation)
+          : () => openSourceDialogFromFailure(generation),
+        secondaryLabel: fallbackLabel,
+        secondaryAction: fallbackAction,
+        closeable: true,
+      });
+    }
+    dom.videoFailureClose.onclick = () => {
+      if (generation !== app.playback.generation) return;
+      clearVideoFailure();
+      app.playback.remoteHandled = false;
+    };
+  }
+
+  function setVideoFailure(mode, detail = "") {
+    app.playback.failureMode = mode;
+    app.playback.failureDetail = String(detail || "");
+    app.playback.failureGeneration = app.playback.generation;
+    renderVideoFailure();
+  }
+
+  function resetPlayback() {
+    clearTimeout(app.videoRetryTimer);
+    app.videoRetryTimer = null;
+    app.videoRetryCount = 0;
+    app.pendingResume = null;
+    app.playback.generation += 1;
+    app.playback.refreshSeq += 1;
+    app.playback.refreshing = false;
+    app.playback.revision += 1;
+    app.playback.quality = "";
+    app.playback.mode = "";
+    app.playback.kind = "";
+    app.playback.remoteHandled = false;
+    app.playback.activeConfig = null;
+    clearVideoFailure();
+    dom.video.pause();
+    releaseVideoResource();
+    disposePreviewAudio();
+    dom.video.removeAttribute("src");
+    dom.video.load();
+    dom.video.muted = app.userMuted;
+    dom.video.volume = app.userVolume;
+    applyPlaybackRate(app.playback.rate);
+    updatePlayIcon();
+  }
+
   function syncSeek() {
     const duration = Number.isFinite(dom.video.duration) ? dom.video.duration : 0;
     dom.seek.max = String(duration);
@@ -905,31 +1263,63 @@
     return Boolean(app.previewAudio && app.previewAudio.getAttribute("src"));
   }
 
-  function setPreviewAudio(audioUrl) {
+  function disposePreviewAudio() {
+    const audio = app.previewAudio;
+    app.previewAudio = null;
+    app.playback.audioResourceToken = 0;
+    if (!audio) return;
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
+  }
+
+  function setPreviewAudio(
+    audioUrl,
+    { token = app.playback.resourceToken, generation = app.playback.generation } = {},
+  ) {
     if (!audioUrl) {
-      if (app.previewAudio) {
-        app.previewAudio.pause();
-        app.previewAudio.removeAttribute("src");
-        app.previewAudio.load();
-      }
+      disposePreviewAudio();
       dom.video.muted = app.userMuted;
       dom.video.volume = app.userVolume;
+      applyPlaybackRate(app.playback.rate);
       return;
     }
-    if (!app.previewAudio) {
-      app.previewAudio = new Audio();
-      app.previewAudio.preload = "auto";
-      app.previewAudio.addEventListener("volumechange", updateVolumeIcon);
+    if (
+      app.previewAudio &&
+      app.previewAudio.getAttribute("src") === audioUrl &&
+      app.playback.audioResourceToken === token
+    ) {
+      dom.video.muted = true;
+      app.previewAudio.volume = app.userVolume;
+      app.previewAudio.muted = app.userMuted;
+      if (dom.volume) dom.volume.value = String(app.userVolume);
+      applyPlaybackRate(app.playback.rate);
+      updateVolumeIcon();
+      return;
     }
-    if (app.previewAudio.getAttribute("src") !== audioUrl) {
-      app.previewAudio.pause();
-      app.previewAudio.src = audioUrl;
-      app.previewAudio.load();
-    }
+    disposePreviewAudio();
+    const audio = new Audio();
+    app.previewAudio = audio;
+    app.playback.audioResourceToken = token;
+    audio.preload = "auto";
+    audio.addEventListener("volumechange", updateVolumeIcon);
+    audio.addEventListener("error", () => {
+      if (
+        audio !== app.previewAudio ||
+        token !== app.playback.resourceToken ||
+        generation !== app.playback.generation
+      ) {
+        return;
+      }
+      handleVideoFailure({ resourceToken: token, generation });
+    });
+    audio.src = audioUrl;
+    audio.load();
     dom.video.muted = true;
-    app.previewAudio.volume = app.userVolume;
-    app.previewAudio.muted = app.userMuted;
+    audio.volume = app.userVolume;
+    audio.muted = app.userMuted;
     if (dom.volume) dom.volume.value = String(app.userVolume);
+    applyPlaybackRate(app.playback.rate);
     updateVolumeIcon();
   }
 
@@ -952,30 +1342,203 @@
     }
   }
 
-  function attachVideoSource(streamUrl, previewAudioUrl = "") {
+  function clearRemoteStallCheck() {
+    clearTimeout(app.videoStallTimer);
+    app.videoStallTimer = null;
+  }
+
+  function clearStablePlaybackCheck() {
+    clearTimeout(app.playback.stableTimer);
+    app.playback.stableTimer = null;
+  }
+
+  function releaseVideoResource() {
+    clearRemoteStallCheck();
+    clearStablePlaybackCheck();
+    if (app.playback.resourceController) {
+      app.playback.resourceController.abort();
+      app.playback.resourceController = null;
+    }
+    app.playback.resourceToken += 1;
+    app.playback.resourceStarted = false;
+    app.playback.audioResourceToken = 0;
+    app.playback.activeResource = null;
+  }
+
+  function isCurrentVideoResource(token, generation) {
+    return (
+      token === app.playback.resourceToken &&
+      generation === app.playback.generation &&
+      app.playback.resourceStarted
+    );
+  }
+
+  function beginVideoResource() {
+    releaseVideoResource();
+    const token = app.playback.resourceToken;
+    const generation = app.playback.generation;
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    app.playback.resourceController = controller;
+    const resource = { token, generation };
+    const current = () => isCurrentVideoResource(token, generation);
+
+    dom.video.addEventListener(
+      "loadstart",
+      () => {
+        if (
+          token === app.playback.resourceToken &&
+          generation === app.playback.generation
+        ) {
+          app.playback.resourceStarted = true;
+        }
+      },
+      options,
+    );
+    dom.video.addEventListener(
+      "loadedmetadata",
+      () => {
+        if (current()) handleVideoLoadedMetadata(resource);
+      },
+      options,
+    );
+    dom.video.addEventListener(
+      "playing",
+      () => {
+        if (current()) handleVideoPlaying(resource);
+      },
+      options,
+    );
+    dom.video.addEventListener(
+      "canplay",
+      () => {
+        if (current()) clearRemoteStallCheck();
+      },
+      options,
+    );
+    dom.video.addEventListener(
+      "waiting",
+      () => {
+        if (!current()) return;
+        clearStablePlaybackCheck();
+        syncPreviewAudio(false);
+        scheduleRemoteStallCheck(resource);
+      },
+      options,
+    );
+    dom.video.addEventListener(
+      "stalled",
+      () => {
+        if (!current()) return;
+        clearStablePlaybackCheck();
+        scheduleRemoteStallCheck(resource);
+      },
+      options,
+    );
+    dom.video.addEventListener(
+      "ended",
+      () => {
+        if (!current()) return;
+        clearRemoteStallCheck();
+        clearStablePlaybackCheck();
+        syncPreviewAudio(false);
+      },
+      options,
+    );
+    dom.video.addEventListener(
+      "error",
+      () => {
+        if (current()) handleVideoResourceError(resource);
+      },
+      options,
+    );
+    return resource;
+  }
+
+  function startVideoResource(streamUrl, previewAudioUrl) {
+    const resource = beginVideoResource();
+    app.playback.activeResource = resource;
+    setPreviewAudio(previewAudioUrl, resource);
+    dom.video.src = streamUrl;
+    dom.video.load();
+    return resource;
+  }
+
+  function attachVideoSource(
+    streamUrl,
+    previewAudioUrl = "",
+    { preserve = false, resetRetries = true } = {},
+  ) {
     clearTimeout(app.videoRetryTimer);
     app.videoRetryTimer = null;
-    setPreviewAudio(previewAudioUrl);
     if (!streamUrl) {
-      app.videoRetryCount = 0;
+      if (resetRetries) app.videoRetryCount = 0;
+      app.pendingResume = null;
+      releaseVideoResource();
+      disposePreviewAudio();
       dom.video.removeAttribute("src");
       dom.video.load();
+      dom.video.muted = app.userMuted;
+      dom.video.volume = app.userVolume;
+      applyPlaybackRate(app.playback.rate);
       setVideoEmpty(true, "打开一段课程视频", "支持本地视频、课程录像和视频链接");
       return;
     }
-    if (dom.video.getAttribute("src") !== streamUrl) {
-      app.videoRetryCount = 0;
-      dom.video.src = streamUrl;
-      dom.video.load();
+    const previous = dom.video.getAttribute("src");
+    const changed = previous !== streamUrl;
+    if (changed) {
+      if (preserve && previous) {
+        if (!app.pendingResume) {
+          app.pendingResume = capturePlaybackPosition();
+        }
+      } else {
+        app.pendingResume = null;
+      }
+      if (resetRetries) app.videoRetryCount = 0;
+      dom.video.pause();
+      startVideoResource(streamUrl, previewAudioUrl);
+    } else if (app.playback.activeResource) {
+      setPreviewAudio(previewAudioUrl);
+    }
+    applyPlaybackRate(app.playback.rate);
+  }
+
+  function playbackUrl(rawUrl, { version = "", quality = "", revision = "" } = {}) {
+    if (!rawUrl) return "";
+    try {
+      const url = new URL(rawUrl, window.location.href);
+      if (version) url.searchParams.set("v", String(version));
+      if (
+        quality &&
+        (url.pathname === PREVIEW_STREAM_URL || url.pathname === PREVIEW_AUDIO_URL)
+      ) {
+        url.searchParams.set("quality", String(quality));
+      }
+      if (revision) url.searchParams.set("r", String(revision));
+      return url.origin === window.location.origin
+        ? `${url.pathname}${url.search}`
+        : url.href;
+    } catch {
+      return String(rawUrl);
     }
   }
 
   function videoPlaybackUrl(video) {
     const streamUrl = String(video?.stream_url || "");
     const version = String(video?.version || "");
-    if (!streamUrl || !version) return streamUrl;
-    const separator = streamUrl.includes("?") ? "&" : "?";
-    return `${streamUrl}${separator}v=${encodeURIComponent(version)}`;
+    return playbackUrl(streamUrl, {
+      version,
+      quality: isRemoteVideo(video) ? app.playback.quality : "",
+      revision: app.playback.revision,
+    });
+  }
+
+  function previewAudioPlaybackUrl(video) {
+    return playbackUrl(String(video?.preview_audio_url || ""), {
+      version: String(video?.version || ""),
+      quality: isRemoteVideo(video) ? app.playback.quality : "",
+      revision: app.playback.revision,
+    });
   }
 
   function syncProcessButton() {
@@ -992,15 +1555,36 @@
     if (!app.state) return;
     const video = app.state.video || {};
     const title = video.title || "未选择视频";
-    setText(dom.videoFile, video.available ? title : video.remote ? `${title} · 远程视频` : title);
-    setText(dom.titlebarFile, video.available ? title : "本地录播课学习工作台");
-    document.title = video.available ? `${title} · 济济一讲` : "济济一讲";
+    const active = selectActivePlayback(video);
+    app.playback.activeConfig = active;
+    if (active) {
+      app.playback.kind = active.kind || "local";
+      app.playback.mode =
+        app.playback.kind === "local" ? "local" : "remote";
+    }
+    setText(
+      dom.videoFile,
+      video.available || active
+        ? title
+        : video.remote
+          ? `${title} · 远程视频`
+          : title,
+    );
+    setText(
+      dom.titlebarFile,
+      video.available || active ? title : "本地录播课学习工作台",
+    );
+    document.title = video.available || active ? `${title} · 济济一讲` : "济济一讲";
 
-    if (video.available && video.stream_url) {
-      attachVideoSource(videoPlaybackUrl(video), video.preview_audio_url || "");
+    if (active) {
+      renderPlaybackOptions(active);
+      attachVideoSource(videoPlaybackUrl(active), previewAudioPlaybackUrl(active), {
+        preserve: true,
+      });
       setVideoEmpty(false);
       dom.videoStage.classList.add("is-ready");
     } else if (video.remote) {
+      renderPlaybackOptions({ kind: "remote", qualities: [] });
       attachVideoSource("");
       setVideoEmpty(
         true,
@@ -1008,9 +1592,11 @@
         "视频会在后台自动下载，随后即可在播放器中查看并同步生成笔记。",
       );
     } else {
+      renderPlaybackOptions({ kind: "local", qualities: [] });
       attachVideoSource("");
       setVideoEmpty(true, "打开一段课程视频", "支持本地视频、课程录像和视频链接");
     }
+    if (app.playback.failureMode) renderVideoFailure();
     syncProcessButton();
   }
 
@@ -1360,8 +1946,10 @@
     );
   }
 
-  async function loadState() {
-    app.state = await requestJson("/api/state");
+  async function loadState(isCurrent = null) {
+    const state = await requestJson("/api/state");
+    if (isCurrent && !isCurrent()) return null;
+    app.state = state;
     renderVideoState();
     if (app.state.job) {
       applyJob(app.state.job);
@@ -1381,8 +1969,9 @@
     return config;
   }
 
-  async function loadTimeline() {
+  async function loadTimeline(isCurrent = null) {
     const data = await requestJson("/api/timeline");
+    if (isCurrent && !isCurrent()) return null;
     app.timeline = Array.isArray(data.segments) ? data.segments : [];
     app.timelineMode =
       data.mode === "chapters"
@@ -1394,8 +1983,9 @@
     return app.timeline;
   }
 
-  async function loadNote() {
+  async function loadNote(isCurrent = null) {
     const note = await requestJson("/api/note");
+    if (isCurrent && !isCurrent()) return null;
     renderNote(note);
     return note;
   }
@@ -1403,44 +1993,82 @@
   function applyJob(job) {
     if (!job) return;
     app.job = job;
-    if (job.preview_stream_url && !job.video_ready && app.state) {
-      const previewSource = `preview:${job.id}`;
-      if (
-        app.state.video?.source !== previewSource ||
-        app.state.video?.stream_url !== job.preview_stream_url
-      ) {
+    if (app.state) {
+      const existing = app.state.video || {};
+      const before = JSON.stringify(existing);
+      const preserveReadyRemote =
+        Boolean(job.video_ready) &&
+        !job.preview?.available &&
+        hasUsableRemotePreview(existing);
+      const preview = job.preview?.available
+        ? job.preview
+        : !preserveReadyRemote && job.preview_stream_url
+          ? {
+              available: true,
+              stream_url: job.preview_stream_url,
+              audio_stream_url: job.preview_audio_url || "",
+              version: job.id,
+              qualities:
+                Array.isArray(existing.qualities) && existing.qualities.length
+                  ? existing.qualities
+                  : [
+                      {
+                        id: "source",
+                        label: "原画",
+                        height: 0,
+                        has_separate_audio: Boolean(job.preview_audio_url),
+                      },
+                    ],
+              selected_quality: existing.selected_quality || "source",
+              kind: existing.kind || "remote",
+            }
+          : null;
+      if (preview) {
+        const localReady = Boolean(job.video_ready || existing.local_ready);
+        const localUrl = String(existing.local_stream_url || "");
+        const localVersion = String(existing.local_version || "");
         app.state.video = {
-          ...(app.state.video || {}),
-          source: previewSource,
+          ...existing,
           available: true,
-          remote: false,
-          stream_url: job.preview_stream_url,
-          preview_audio_url: job.preview_audio_url || "",
-          version: job.id,
+          remote: true,
+          stream_url: preview.stream_url || PREVIEW_STREAM_URL,
+          preview_audio_url: preview.audio_stream_url || "",
+          version: preview.version || job.id,
+          qualities: preview.qualities || [],
+          selected_quality: preview.selected_quality || "source",
+          kind: preview.kind || "remote",
+          local_ready: localReady,
+          local_stream_url: localReady
+            ? localUrl || "/api/video/stream"
+            : localUrl,
+          local_version: localVersion || job.video_version || "",
         };
+      } else if (preserveReadyRemote) {
+        app.state.video = {
+          ...existing,
+          available: true,
+          remote: true,
+          local_ready: true,
+          local_stream_url:
+            String(existing.local_stream_url || "") || "/api/video/stream",
+          local_version:
+            String(existing.local_version || "") ||
+            String(job.video_version || job.id || ""),
+        };
+      } else if (job.video_ready) {
+        app.state.video = {
+          ...existing,
+          ...localPlaybackConfig({
+            ...existing,
+            local_stream_url: "/api/video/stream",
+            local_version: job.video_version || job.id,
+          }),
+          title: existing.title || "",
+        };
+      }
+      if (JSON.stringify(app.state.video) !== before) {
         renderVideoState();
       }
-    }
-    if (
-      job.video_ready &&
-      app.state?.video?.version !== job.video_version
-    ) {
-      const previewWasActive = String(app.state?.video?.source || "").startsWith("preview:");
-      const resumeTime = previewWasActive ? Number(dom.video.currentTime) || 0 : 0;
-      const resumePlayback = previewWasActive && !dom.video.paused;
-      app.state.video = {
-        ...(app.state.video || {}),
-        source: "local",
-        available: true,
-        remote: false,
-        stream_url: "/api/video/stream",
-        preview_audio_url: "",
-        version: job.video_version || job.id,
-      };
-      app.pendingResume = previewWasActive
-        ? { time: resumeTime, play: resumePlayback }
-        : null;
-      renderVideoState();
     }
     const status = job.status || "running";
     const progress = Number(job.progress) || 0;
@@ -1494,8 +2122,9 @@
     }
   }
 
-  async function refreshLiveJob(job) {
+  async function refreshLiveJob(job, isCurrent = () => true) {
     if (!job?.has_workdir) return;
+    if (!isCurrent()) return;
     if (app.liveWorkdir !== job.id) {
       app.liveWorkdir = job.id;
       app.lastLiveRefresh = 0;
@@ -1504,8 +2133,8 @@
     if (now - app.lastLiveRefresh < 2500) return;
     app.lastLiveRefresh = now;
     try {
-      await Promise.all([loadTimeline(), loadNote()]);
-      if (app.job?.status === "running") {
+      await Promise.all([loadTimeline(isCurrent), loadNote(isCurrent)]);
+      if (isCurrent() && app.job?.status === "running") {
         setText(
           dom.noteStatus,
           app.timeline.length
@@ -1522,29 +2151,66 @@
     }
   }
 
-  function stopPolling() {
+  function clearPollTimer() {
     if (app.pollTimer) {
       clearTimeout(app.pollTimer);
       app.pollTimer = null;
     }
   }
 
-  function startPolling(jobId) {
+  function isCurrentPoll(pollSeq, jobId) {
+    return (
+      pollSeq === app.pollSeq &&
+      String(app.pollJobId ?? "") === String(jobId ?? "")
+    );
+  }
+
+  function stopPolling() {
+    clearPollTimer();
+    app.pollSeq += 1;
+    app.pollJobId = "";
+  }
+
+  function clearActiveJob() {
     stopPolling();
+    app.job = null;
+    app.liveWorkdir = "";
+    app.lastLiveRefresh = 0;
+  }
+
+  function startPolling(jobId) {
+    const expectedJobId = String(jobId ?? "").trim();
+    if (!expectedJobId) return;
+    stopPolling();
+    app.pollJobId = expectedJobId;
+    const pollSeq = app.pollSeq;
+    const isCurrent = () => isCurrentPoll(pollSeq, expectedJobId);
     const poll = async () => {
       try {
-        const job = await requestJson(`/api/job?id=${encodeURIComponent(jobId)}`);
+        const job = await requestJson(
+          `/api/job?id=${encodeURIComponent(expectedJobId)}`,
+        );
+        if (!isCurrent()) return;
+        if (String(job?.id ?? "") !== expectedJobId) {
+          stopPolling();
+          return;
+        }
         applyJob(job);
         if (job.status === "running" || job.status === "queued") {
-          await refreshLiveJob(job);
+          await refreshLiveJob(job, isCurrent);
+          if (!isCurrent()) return;
           app.pollTimer = setTimeout(poll, 900);
           return;
         }
-        stopPolling();
+        clearPollTimer();
         if (job.status === "complete") {
-          await refreshAfterJob(job);
+          await refreshAfterJob(job, isCurrent);
+          if (isCurrent()) stopPolling();
+          return;
         }
+        stopPolling();
       } catch (error) {
+        if (!isCurrent()) return;
         stopPolling();
         dom.processVideo.disabled = false;
         setJobStatus("状态读取失败", "error");
@@ -1554,33 +2220,30 @@
     app.pollTimer = setTimeout(poll, 600);
   }
 
-  async function refreshAfterJob(job) {
+  async function refreshAfterJob(job, isCurrent = () => true) {
+    if (!isCurrent()) return;
     try {
-      await loadState();
-      await Promise.all([loadTimeline(), loadNote()]);
-      if (job?.video_ready) {
-        attachVideoSource(
-          videoPlaybackUrl(app.state?.video),
-          app.state?.video?.preview_audio_url || "",
-        );
-        setVideoEmpty(false);
-        dom.videoStage.classList.add("is-ready");
-      }
+      const state = await loadState(isCurrent);
+      if (!isCurrent() || !state) return;
+      await Promise.all([loadTimeline(isCurrent), loadNote(isCurrent)]);
+      if (!isCurrent()) return;
       app.liveWorkdir = "";
       setText(dom.noteStatus, "已生成");
       showToast("笔记已生成，可以开始复习或提问", "success");
     } catch (error) {
+      if (!isCurrent()) return;
       showToast(error.message, "error");
     }
   }
 
   async function openVideo(payload) {
-    app.pendingResume = null;
     const result = await requestJson("/api/video/open", {
       method: "POST",
       body: JSON.stringify(payload),
     });
+    clearActiveJob();
     app.state = result;
+    resetPlayback();
     renderVideoState();
     await Promise.all([loadTimeline(), loadNote()]);
     if (result.video?.available) {
@@ -1655,7 +2318,9 @@
           `正在上传视频 ${percent}%`,
         );
       });
+      clearActiveJob();
       app.state = result;
+      resetPlayback();
       renderVideoState();
       await Promise.all([loadTimeline(), loadNote()]);
       setVideoEmpty(false);
@@ -1778,6 +2443,8 @@
       dom.sourceDialog.showModal();
       return false;
     }
+    clearActiveJob();
+    const processSeq = app.pollSeq;
     dom.processVideo.hidden = true;
     dom.processVideo.disabled = true;
     setJobStatus("准备开始", "running");
@@ -1791,10 +2458,12 @@
           engine: app.config?.asr?.engine || "local",
         }),
       });
+      if (processSeq !== app.pollSeq) return false;
       applyJob(data.job);
       if (data.job?.id) startPolling(data.job.id);
       return true;
     } catch (error) {
+      if (processSeq !== app.pollSeq) return false;
       dom.processVideo.hidden = false;
       dom.processVideo.disabled = false;
       setJobStatus("启动失败", "error");
@@ -1951,34 +2620,362 @@
     toggleModelSourceFields();
   }
 
-  function bindVideoEvents() {
-    dom.video.addEventListener("loadedmetadata", () => {
-      app.videoRetryCount = 0;
-      setVideoEmpty(false);
-      syncSeek();
-      if (app.pendingResume) {
-        const resume = app.pendingResume;
-        app.pendingResume = null;
-        try {
-          dom.video.currentTime = Math.min(
-            resume.time,
-            Number.isFinite(dom.video.duration) ? dom.video.duration : resume.time,
-          );
-        } catch {
-          // Keep the default playback position if the media cannot seek yet.
-        }
-        if (resume.play) {
-          dom.video.play().catch(() => {});
-        }
+  function capturePlaybackPosition() {
+    return {
+      time: Number(dom.video.currentTime) || 0,
+      play: Boolean(
+        dom.video.getAttribute("src") &&
+        !dom.video.paused &&
+        !dom.video.ended,
+      ),
+    };
+  }
+
+  function preservePendingResume() {
+    if (!app.pendingResume) {
+      app.pendingResume = capturePlaybackPosition();
+    }
+  }
+
+  function isCurrentGeneration(generation) {
+    return generation === app.playback.generation;
+  }
+
+  function advancePlaybackGeneration() {
+    app.playback.generation += 1;
+    app.playback.refreshSeq += 1;
+    app.playback.refreshing = false;
+    return app.playback.generation;
+  }
+
+  function openSourceDialogFromFailure(generation) {
+    if (!isCurrentGeneration(generation)) return;
+    clearVideoFailure();
+    app.playback.remoteHandled = false;
+    dom.sourceDialog.showModal();
+  }
+
+  async function refreshRemotePreview({
+    showStatus = true,
+    generation = app.playback.generation,
+  } = {}) {
+    if (!isCurrentGeneration(generation) || app.playback.refreshing) return false;
+    const previousQuality = app.playback.quality;
+    preservePendingResume();
+    dom.video.pause();
+    releaseVideoResource();
+    disposePreviewAudio();
+    const requestSeq = ++app.playback.refreshSeq;
+    app.playback.refreshing = true;
+    if (showStatus) {
+      setVideoFailure("remote_recovering");
+    }
+    try {
+      const state = await requestJson("/api/video/preview/refresh", {
+        method: "POST",
+        body: "{}",
+      });
+      if (!isCurrentGeneration(generation) || requestSeq !== app.playback.refreshSeq) {
+        return false;
       }
-      syncPreviewAudio(!dom.video.paused);
+      if (!state?.video?.stream_url) {
+        throw new Error("没有解析到可播放的远程视频流");
+      }
+      app.state = state;
+      if (
+        previousQuality &&
+        Array.isArray(state.video.qualities) &&
+        state.video.qualities.some((item) => item.id === previousQuality)
+      ) {
+        state.video.selected_quality = previousQuality;
+      }
+      app.playback.quality = previousQuality;
+      app.playback.mode = "remote";
+      app.playback.remoteHandled = true;
+      app.playback.revision += 1;
+      clearVideoFailure();
+      renderVideoState();
+      return true;
+    } catch (error) {
+      if (!isCurrentGeneration(generation) || requestSeq !== app.playback.refreshSeq) {
+        return false;
+      }
+      throw error;
+    } finally {
+      if (requestSeq === app.playback.refreshSeq) {
+        app.playback.refreshing = false;
+      }
+    }
+  }
+
+  async function retryRemoteFromPrompt(generation) {
+    if (!isCurrentGeneration(generation)) return;
+    app.playback.remoteHandled = true;
+    setVideoFailure("remote_recovering");
+    try {
+      await refreshRemotePreview({ showStatus: false, generation });
+    } catch (error) {
+      if (!isCurrentGeneration(generation)) return;
+      app.playback.remoteHandled = true;
+      setVideoFailure("remote_expired", error.message);
+    }
+  }
+
+  function switchToLocalFallback(generation) {
+    if (!isCurrentGeneration(generation)) return;
+    if (!app.state?.video?.local_ready) return;
+    preservePendingResume();
+    dom.video.pause();
+    advancePlaybackGeneration();
+    app.playback.mode = "local";
+    app.playback.quality = "source";
+    app.playback.revision += 1;
+    app.playback.remoteHandled = false;
+    clearVideoFailure();
+    renderVideoState();
+    showToast("已切换到本地文件，AI 处理不受影响", "success");
+  }
+
+  async function reloginTongjiForPlayback(generation) {
+    if (!isCurrentGeneration(generation)) return;
+    preservePendingResume();
+    app.playback.remoteHandled = true;
+    setVideoFailure("tongji_relogin");
+    try {
+      await requestJson("/api/tongji/login", {
+        method: "POST",
+        body: "{}",
+      });
+      if (!isCurrentGeneration(generation)) return;
+      let loggedIn = false;
+      const deadline = Date.now() + 120000;
+      while (isCurrentGeneration(generation) && Date.now() <= deadline) {
+        const status = await requestJson("/api/tongji/status");
+        if (!isCurrentGeneration(generation)) return;
+        if (status.logged_in) {
+          loggedIn = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+      if (!isCurrentGeneration(generation)) return;
+      if (!loggedIn) {
+        throw new Error("等待同济登录超时，请完成登录后重试。");
+      }
+      await refreshRemotePreview({ showStatus: false, generation });
+    } catch (error) {
+      if (!isCurrentGeneration(generation)) return;
+      app.playback.remoteHandled = true;
+      setVideoFailure("tongji_expired", error.message);
+    }
+  }
+
+  async function recoverNonTongjiPreview(generation) {
+    try {
+      await refreshRemotePreview({ showStatus: false, generation });
+    } catch (error) {
+      if (!isCurrentGeneration(generation)) return;
+      app.playback.remoteHandled = true;
+      setVideoFailure("remote_expired", error.message);
+    }
+  }
+
+  function handleVideoFailure(resource = null) {
+    if (
+      resource &&
+      (resource.generation !== app.playback.generation ||
+        resource.token !== app.playback.resourceToken)
+    ) {
+      return;
+    }
+    const generation = app.playback.generation;
+    const kind = app.playback.kind || app.playback.activeConfig?.kind || "";
+    if (app.playback.mode === "local" || kind === "local") return;
+    clearRemoteStallCheck();
+    clearStablePlaybackCheck();
+    preservePendingResume();
+    dom.video.pause();
+    disposePreviewAudio();
+    releaseVideoResource();
+    if (app.playback.failureMode) return;
+    if (kind === "tongji") {
+      app.playback.remoteHandled = true;
+      setVideoFailure("tongji_expired");
+      return;
+    }
+    if (app.playback.remoteHandled) {
+      setVideoFailure("remote_expired");
+      return;
+    }
+    app.playback.remoteHandled = true;
+    setVideoFailure("remote_recovering");
+    void recoverNonTongjiPreview(generation);
+  }
+
+  function scheduleRemoteStallCheck(resource) {
+    clearRemoteStallCheck();
+    if (
+      app.playback.mode === "local" ||
+      !dom.video.getAttribute("src") ||
+      dom.video.paused ||
+      dom.video.ended
+    ) {
+      return;
+    }
+    app.videoStallTimer = setTimeout(() => {
+      if (
+        isCurrentVideoResource(resource.token, resource.generation) &&
+        app.playback.mode !== "local" &&
+        !dom.video.paused &&
+        !dom.video.ended &&
+        dom.video.readyState < 3
+      ) {
+        handleVideoFailure(resource);
+      }
+    }, 15000);
+  }
+
+  function scheduleStablePlaybackReset(resource) {
+    clearStablePlaybackCheck();
+    if (!app.playback.remoteHandled || app.playback.mode === "local") return;
+    app.playback.stableTimer = setTimeout(() => {
+      if (
+        isCurrentVideoResource(resource.token, resource.generation) &&
+        !dom.video.paused &&
+        !dom.video.ended
+      ) {
+        app.playback.remoteHandled = false;
+      }
+    }, REMOTE_STABLE_PLAY_MS);
+  }
+
+  function handleVideoLoadedMetadata(resource) {
+    if (
+      !isCurrentVideoResource(resource.token, resource.generation) ||
+      dom.video.readyState < 1
+    ) {
+      return;
+    }
+    clearRemoteStallCheck();
+    setVideoEmpty(false);
+    applyPlaybackRate(app.playback.rate);
+    updateSingleQualityLabelFromMedia();
+    syncSeek();
+    if (app.pendingResume) {
+      const resume = app.pendingResume;
+      app.pendingResume = null;
+      try {
+        dom.video.currentTime = Math.min(
+          resume.time,
+          Number.isFinite(dom.video.duration) ? dom.video.duration : resume.time,
+        );
+      } catch {
+        // Keep the default playback position if the media cannot seek yet.
+      }
+      if (resume.play) {
+        playMedia(dom.video).catch(() => {});
+      }
+    }
+    syncPreviewAudio(!dom.video.paused);
+  }
+
+  function handleVideoPlaying(resource) {
+    if (
+      !isCurrentVideoResource(resource.token, resource.generation) ||
+      dom.video.paused ||
+      dom.video.readyState < 2
+    ) {
+      return;
+    }
+    clearRemoteStallCheck();
+    applyPlaybackRate(app.playback.rate);
+    syncPreviewAudio(true);
+    if (app.playback.mode === "local") {
+      clearStablePlaybackCheck();
+      app.videoRetryCount = 0;
+      app.playback.remoteHandled = false;
+      return;
+    }
+    if (app.playback.remoteHandled) {
+      scheduleStablePlaybackReset(resource);
+    } else {
+      clearStablePlaybackCheck();
+    }
+  }
+
+  function handleVideoResourceError(resource) {
+    if (!isCurrentVideoResource(resource.token, resource.generation)) return;
+    const src = dom.video.getAttribute("src");
+    const code = Number(dom.video.error?.code) || 0;
+    if (!src || code === 0 || code === 1) return;
+    if (app.playback.mode !== "local" && app.playback.kind !== "local") {
+      console.warn("[video] remote playback failed", {
+        code,
+        message: dom.video.error?.message || "",
+        src,
+      });
+      handleVideoFailure(resource);
+      return;
+    }
+    if (app.videoRetryCount < 1) {
+      app.videoRetryCount += 1;
+      clearTimeout(app.videoRetryTimer);
+      app.videoRetryTimer = setTimeout(() => {
+        if (!isCurrentVideoResource(resource.token, resource.generation)) return;
+        const current = dom.video.getAttribute("src");
+        if (!current) return;
+        const retryUrl = new URL(current, window.location.href);
+        retryUrl.searchParams.set("_retry", String(Date.now()));
+        attachVideoSource(`${retryUrl.pathname}${retryUrl.search}`, "", {
+          preserve: true,
+          resetRetries: false,
+        });
+      }, 700);
+      return;
+    }
+    clearTimeout(app.videoRetryTimer);
+    app.videoRetryTimer = null;
+    const descriptions = {
+      2: "网络读取中断，请确认视频仍在处理中。",
+      3: "视频解码失败，文件可能尚未写完。",
+      4: "当前浏览器不支持该视频编码。",
+    };
+    setVideoEmpty(
+      true,
+      "视频暂时无法播放",
+      descriptions[code] || "文件可能正在处理，请稍后重新打开视频。",
+    );
+    console.warn("[video] playback failed", { code, message: dom.video.error?.message || "", src });
+  }
+
+  function switchQuality(qualityId) {
+    const value = String(qualityId || "");
+    if (!value || value === app.playback.quality) return;
+    const active = app.playback.activeConfig;
+    if (!active || active.kind === "local") return;
+    if (!qualityOptions(active).some((item) => item.id === value)) return;
+    preservePendingResume();
+    advancePlaybackGeneration();
+    app.playback.quality = value;
+    app.playback.mode = "remote";
+    app.playback.remoteHandled = false;
+    app.playback.revision += 1;
+    clearVideoFailure();
+    renderVideoState();
+  }
+
+  function bindVideoEvents() {
+    dom.video.addEventListener("durationchange", () => {
+      if (app.playback.resourceStarted) syncSeek();
     });
-    dom.video.addEventListener("durationchange", syncSeek);
     dom.video.addEventListener("timeupdate", () => {
+      if (!app.playback.resourceStarted) return;
+      clearRemoteStallCheck();
       syncSeek();
       syncPreviewAudio(!dom.video.paused);
     });
     dom.video.addEventListener("seeking", () => {
+      if (!app.playback.resourceStarted) return;
       if (hasPreviewAudio()) {
         try {
           app.previewAudio.currentTime = Number(dom.video.currentTime) || 0;
@@ -1988,15 +2985,22 @@
         app.previewAudio.pause();
       }
     });
-    dom.video.addEventListener("seeked", () => syncPreviewAudio(!dom.video.paused));
-    dom.video.addEventListener("playing", () => syncPreviewAudio(true));
-    dom.video.addEventListener("waiting", () => syncPreviewAudio(false));
-    dom.video.addEventListener("ended", () => syncPreviewAudio(false));
+    dom.video.addEventListener("seeked", () => {
+      if (app.playback.resourceStarted) syncPreviewAudio(!dom.video.paused);
+    });
     dom.video.addEventListener("play", () => {
+      if (!app.playback.resourceStarted) return;
       updatePlayIcon();
+      applyPlaybackRate(app.playback.rate);
       syncPreviewAudio(true);
     });
     dom.video.addEventListener("pause", () => {
+      clearRemoteStallCheck();
+      clearStablePlaybackCheck();
+      if (!app.playback.resourceStarted) {
+        updatePlayIcon();
+        return;
+      }
       updatePlayIcon();
       syncPreviewAudio(false);
     });
@@ -2012,47 +3016,37 @@
       }
       updateVolumeIcon();
     });
-    dom.video.addEventListener("error", () => {
-      const src = dom.video.getAttribute("src");
-      const code = Number(dom.video.error?.code) || 0;
-      if (!src || code === 1) return;
-      if (app.videoRetryCount < 1) {
-        app.videoRetryCount += 1;
-        clearTimeout(app.videoRetryTimer);
-        app.videoRetryTimer = setTimeout(() => {
-          const current = dom.video.getAttribute("src");
-          if (!current) return;
-          const retryUrl = new URL(current, window.location.href);
-          retryUrl.searchParams.set("_retry", String(Date.now()));
-          dom.video.src = `${retryUrl.pathname}${retryUrl.search}`;
-          dom.video.load();
-        }, 700);
+    dom.playToggle.addEventListener("click", async () => {
+      const resource = app.playback.activeResource;
+      const remoteUnavailable =
+        app.playback.mode !== "local" &&
+        app.playback.kind !== "local" &&
+        (!resource ||
+          resource.token !== app.playback.resourceToken ||
+          resource.generation !== app.playback.generation);
+      if (
+        (dom.video.error || remoteUnavailable) &&
+        app.playback.mode !== "local" &&
+        app.playback.kind !== "local"
+      ) {
+        handleVideoFailure();
         return;
       }
-      const descriptions = {
-        2: "网络读取中断，请确认视频仍在处理中。",
-        3: "视频解码失败，文件可能尚未写完。",
-        4: "当前浏览器不支持该视频编码。",
-      };
-      setVideoEmpty(
-        true,
-        "视频暂时无法播放",
-        descriptions[code] || "文件可能正在处理，请稍后重新打开视频。",
-      );
-      console.warn("[video] playback failed", {
-        code,
-        message: dom.video.error?.message || "",
-        src,
-      });
-    });
-    dom.playToggle.addEventListener("click", async () => {
       if (dom.video.paused) {
+        const activeResource = app.playback.activeResource;
         const audioPlay = hasPreviewAudio()
           ? playMedia(app.previewAudio)
           : Promise.resolve(false);
         try {
           const [videoStarted] = await Promise.all([playMedia(dom.video), audioPlay]);
-          if (videoStarted) syncPreviewAudio(true);
+          if (
+            videoStarted &&
+            activeResource === app.playback.activeResource &&
+            activeResource?.token === app.playback.resourceToken &&
+            activeResource?.generation === app.playback.generation
+          ) {
+            syncPreviewAudio(true);
+          }
         } catch (error) {
           showToast(error.message, "error");
         }
@@ -2069,6 +3063,13 @@
       applyVolume(dom.volume.value, { unmute: true });
     });
     dom.muteToggle.addEventListener("click", toggleMuted);
+    dom.qualitySelect.addEventListener("change", () => {
+      switchQuality(dom.qualitySelect.value);
+    });
+    dom.playbackRate.addEventListener("change", () => {
+      applyPlaybackRate(dom.playbackRate.value);
+      syncPreviewAudio(!dom.video.paused);
+    });
     dom.fullscreen.addEventListener("click", async () => {
       try {
         if (document.fullscreenElement) await document.exitFullscreen();

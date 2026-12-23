@@ -68,6 +68,145 @@ ALLOWED_VIDEO_EXTENSIONS = {
 STATE_LOCK = threading.RLock()
 JOB_LOCK = threading.RLock()
 PREVIEW_LOCK = threading.RLock()
+PREVIEW_REVISIONS: dict[str, int] = {}
+PREVIEW_REFRESH_LOCK = threading.Lock()
+PREVIEW_REFRESH_MAX_CONCURRENCY = max(
+    1,
+    min(
+        32,
+        int(os.environ.get("JIJI_PREVIEW_REFRESH_CONCURRENCY", "4") or 4),
+    ),
+)
+PREVIEW_REFRESH_SLOTS = threading.BoundedSemaphore(
+    PREVIEW_REFRESH_MAX_CONCURRENCY
+)
+PREVIEW_REFRESH_INFLIGHT: dict[tuple[str, str], _PreviewRefreshFlight] = {}
+
+
+class PreviewRefreshConflict(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("视频来源或预览状态已变化，请使用最新播放状态。")
+
+
+class PreviewRefreshBusy(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("远程播放地址正在刷新，请稍后重试。")
+
+
+class _PreviewRefreshFlight:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.preview: dict | None = None
+        self.revision = 0
+        self.error: BaseException | None = None
+
+
+def _preview_options(preview: dict | None) -> list[dict]:
+    if not isinstance(preview, dict):
+        return []
+    raw = preview.get("qualities")
+    if isinstance(raw, list) and raw:
+        options = [dict(item) for item in raw if isinstance(item, dict)]
+    else:
+        headers = dict(preview.get("headers") or {})
+        options = [{
+            "id": "source",
+            "label": "原画",
+            "height": 0,
+            "video_url": str(preview.get("video_url") or ""),
+            "audio_url": str(preview.get("audio_url") or ""),
+            "headers": headers,
+            "audio_headers": dict(preview.get("audio_headers") or headers),
+        }]
+    result = []
+    used: set[str] = set()
+    for index, item in enumerate(options):
+        quality_id = str(item.get("id") or f"source-{index + 1}")
+        if quality_id in used:
+            quality_id = f"{quality_id}-{index + 1}"
+        used.add(quality_id)
+        item["id"] = quality_id
+        item.setdefault("label", "原画")
+        item.setdefault("height", 0)
+        item.setdefault("video_url", str(preview.get("video_url") or ""))
+        item.setdefault("audio_url", "")
+        item.setdefault("headers", dict(preview.get("headers") or {}))
+        item.setdefault("audio_headers", item["headers"])
+        result.append(item)
+    return result
+
+
+def _select_preview_quality(
+    preview: dict | None, requested: str = ""
+) -> dict | None:
+    options = _preview_options(preview)
+    if not options:
+        return None
+    requested = str(requested or "").strip()
+    if requested:
+        return next((item for item in options if item["id"] == requested), None)
+    selected = str((preview or {}).get("selected_quality") or "")
+    return next(
+        (item for item in options if item["id"] == selected),
+        options[0],
+    )
+
+
+def _preview_version(preview: dict) -> str:
+    explicit = str(preview.get("version") or "")
+    if explicit:
+        return explicit
+    digest = hashlib.sha256()
+    for item in _preview_options(preview):
+        digest.update(str(item.get("video_url") or "").encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(item.get("audio_url") or "").encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()[:12]
+
+
+def preview_public_payload(preview: dict | None) -> dict | None:
+    options = _preview_options(preview)
+    selected = _select_preview_quality(preview)
+    if not preview or not options or not selected:
+        return None
+    selected_has_separate_audio = bool(selected.get("audio_url"))
+    return {
+        "available": bool(selected.get("video_url")),
+        "stream_url": "/api/video/preview",
+        "audio_stream_url": "/api/video/preview-audio"
+        if selected_has_separate_audio
+        else "",
+        "qualities": [
+            {
+                "id": item["id"],
+                "label": str(item.get("label") or "原画"),
+                "height": int(item.get("height") or 0),
+                "has_separate_audio": bool(item.get("audio_url")),
+                "audio_stream_url": "/api/video/preview-audio"
+                if item.get("audio_url")
+                else "",
+            }
+            for item in options
+        ],
+        "selected_quality": selected["id"],
+        "version": _preview_version(preview),
+        "kind": "tongji" if preview.get("tongji") else "remote",
+    }
+
+
+def _copy_preview(preview: dict) -> dict:
+    copied = dict(preview)
+    copied["qualities"] = [
+        {
+            **item,
+            "headers": dict(item.get("headers") or {}),
+            "audio_headers": dict(item.get("audio_headers") or {}),
+        }
+        for item in _preview_options(preview)
+    ]
+    copied["version"] = _preview_version(preview)
+    return copied
 
 
 def is_local_distribution() -> bool:
@@ -132,8 +271,10 @@ class JobState:
         self.logs: list[str] = []
         self.workdir = ""
         self.video_path = ""
+        self.source = ""
         self.preview_stream_url = ""
         self.preview_audio_url = ""
+        self.preview: dict | None = None
         self.started_at = time.time()
         self.finished_at = None
         self.lock = threading.RLock()
@@ -161,17 +302,37 @@ class JobState:
             self.logs = self.logs[-80:]
             self.message = text
 
-    def set_context(self, *, workdir: str = "", video_path: str = "") -> None:
+    def set_context(
+        self,
+        *,
+        workdir: str = "",
+        video_path: str = "",
+        source: str = "",
+    ) -> None:
         with self.lock:
             if workdir:
                 self.workdir = workdir
             if video_path:
                 self.video_path = video_path
+            if source:
+                self.source = source
 
-    def set_preview(self, *, stream_url: str = "", audio_url: str = "") -> None:
+    def set_preview(
+        self,
+        preview: dict | None = None,
+        *,
+        stream_url: str = "",
+        audio_url: str = "",
+    ) -> None:
         with self.lock:
-            self.preview_stream_url = stream_url
-            self.preview_audio_url = audio_url
+            self.preview = _copy_preview(preview) if preview else None
+            public = preview_public_payload(self.preview)
+            self.preview_stream_url = stream_url or (
+                "/api/video/preview" if public and public.get("available") else ""
+            )
+            self.preview_audio_url = audio_url or (
+                "/api/video/preview-audio" if public and public.get("audio_stream_url") else ""
+            )
 
     def cancel(self, message: str = "收到新任务，正在取消旧任务") -> None:
         with self.lock:
@@ -222,17 +383,24 @@ class JobState:
                 else "",
                 "preview_stream_url": self.preview_stream_url,
                 "preview_audio_url": self.preview_audio_url,
+                "preview": preview_public_payload(self.preview),
                 "logs": list(self.logs[-12:]),
                 "elapsed": int((self.finished_at or time.time()) - self.started_at),
             }
 
 
 def state_snapshot(principal_id: str = "local") -> dict:
-    if principal_id == "local":
-        with STATE_LOCK:
-            state = dict(APP_STATE)
-    else:
-        state = STORE.get_state(principal_id)
+    with JOB_LOCK:
+        if principal_id == "local":
+            with STATE_LOCK:
+                state = dict(APP_STATE)
+        else:
+            state = STORE.get_state(principal_id)
+        current = JOBS.get(principal_id)
+        if principal_id == "local" and not current:
+            current = CURRENT_JOB
+        job = current.snapshot() if current else None
+        preview = preview_public_payload(get_remote_preview(principal_id))
     source = state.get("source", "")
     video_path = (
         source
@@ -241,45 +409,268 @@ def state_snapshot(principal_id: str = "local") -> dict:
     )
     workdir = state.get("workdir") or ""
     note = pipeline.note_payload(workdir)
-    with JOB_LOCK:
-        current = JOBS.get(principal_id)
-        if principal_id == "local" and not current:
-            current = CURRENT_JOB
-        job = current.snapshot() if current else None
     version_source = video_path or source
-    return {
-        "video": {
+    local_version = (
+        hashlib.sha256(video_path.encode("utf-8")).hexdigest()[:12]
+        if video_path
+        else ""
+    )
+    if preview and preview.get("available"):
+        video = {
             "title": state.get("title", ""),
-            "available": bool(video_path),
+            "available": True,
+            "remote": True,
+            "stream_url": preview["stream_url"],
+            "preview_audio_url": preview["audio_stream_url"],
+            "version": preview["version"],
+            "qualities": preview["qualities"],
+            "selected_quality": preview["selected_quality"],
+            "kind": preview["kind"],
+            "local_ready": bool(video_path),
+            "local_stream_url": "/api/video/stream" if video_path else "",
+            "local_version": local_version,
+        }
+    elif video_path:
+        video = {
+            "title": state.get("title", ""),
+            "available": True,
+            "remote": False,
+            "stream_url": "/api/video/stream",
+            "preview_audio_url": "",
+            "version": local_version,
+            "qualities": [{"id": "source", "label": "原画", "height": 0}],
+            "selected_quality": "source",
+            "kind": "local",
+            "local_ready": True,
+            "local_stream_url": "/api/video/stream",
+            "local_version": local_version,
+        }
+    else:
+        video = {
+            "title": state.get("title", ""),
+            "available": False,
             "remote": bool(source and pipeline.is_url(source)),
-            "stream_url": "/api/video/stream" if video_path else "",
+            "stream_url": "",
+            "preview_audio_url": "",
             "version": hashlib.sha256(version_source.encode("utf-8")).hexdigest()[:12]
             if version_source
             else "",
-        },
+            "qualities": [],
+            "selected_quality": "",
+            "kind": "remote" if source and pipeline.is_url(source) else "local",
+            "local_ready": False,
+            "local_stream_url": "",
+            "local_version": "",
+        }
+    return {
+        "video": video,
         "note_ready": note["ready"],
         "pdf_ready": note["pdf_ready"],
         "job": job,
     }
 
 
-def set_remote_preview(preview: dict | None, principal_id: str = "local") -> None:
+def _current_job_locked(principal_id: str) -> JobState | None:
+    job = JOBS.get(principal_id)
+    if principal_id == "local" and not job:
+        job = CURRENT_JOB
+    return job
+
+
+def _session_source_locked(principal_id: str) -> str:
+    if principal_id == "local":
+        with STATE_LOCK:
+            return str(APP_STATE.get("source") or "")
+    return str(STORE.get_state(principal_id).get("source") or "")
+
+
+def _store_remote_preview_locked(
+    preview: dict | None,
+    principal_id: str = "local",
+) -> dict | None:
     global REMOTE_PREVIEW
+    stored = _copy_preview(preview) if preview else None
     with PREVIEW_LOCK:
         if principal_id == "local":
-            REMOTE_PREVIEW = dict(preview) if preview else None
-        if preview:
-            PREVIEWS[principal_id] = dict(preview)
+            REMOTE_PREVIEW = stored
+        if stored:
+            PREVIEWS[principal_id] = stored
         else:
             PREVIEWS.pop(principal_id, None)
+    PREVIEW_REVISIONS[principal_id] = PREVIEW_REVISIONS.get(principal_id, 0) + 1
+    return stored
+
+
+def set_remote_preview(preview: dict | None, principal_id: str = "local") -> None:
+    with JOB_LOCK:
+        _store_remote_preview_locked(preview, principal_id)
 
 
 def get_remote_preview(principal_id: str = "local") -> dict | None:
     with PREVIEW_LOCK:
         if principal_id == "local" and REMOTE_PREVIEW:
-            return dict(REMOTE_PREVIEW)
+            return _copy_preview(REMOTE_PREVIEW)
         preview = PREVIEWS.get(principal_id)
-        return dict(preview) if preview else None
+        return _copy_preview(preview) if preview else None
+
+
+def _refresh_binding_locked(principal_id: str) -> dict:
+    raw_job = _current_job_locked(principal_id)
+    job_source = ""
+    job_preview = None
+    if raw_job:
+        with raw_job.lock:
+            if not raw_job.cancel_event.is_set():
+                job_source = raw_job.source
+                if raw_job.preview:
+                    job_preview = _copy_preview(raw_job.preview)
+    preview = get_remote_preview(principal_id) or job_preview
+    state_source = _session_source_locked(principal_id)
+    state_remote = state_source if pipeline.is_url(state_source) else ""
+    source = str(
+        state_remote
+        or (preview or {}).get("source")
+        or job_source
+    ).strip()
+    if not source or not pipeline.is_url(source):
+        raise ValueError("当前没有可重新解析的远程播放地址")
+    # A cancelled or unrelated task must not own a new source's preview.
+    job = raw_job if raw_job and job_source == source else None
+    return {
+        "principal_id": principal_id,
+        "source": source,
+        "revision": PREVIEW_REVISIONS.get(principal_id, 0),
+        "job": job,
+    }
+
+
+def _refresh_snapshot(principal_id: str) -> dict:
+    with JOB_LOCK:
+        return _refresh_binding_locked(principal_id)
+
+
+def _refresh_snapshot_current_locked(snapshot: dict) -> bool:
+    principal_id = snapshot["principal_id"]
+    if PREVIEW_REVISIONS.get(principal_id, 0) != snapshot["revision"]:
+        return False
+    try:
+        current = _refresh_binding_locked(principal_id)
+    except ValueError:
+        return False
+    return (
+        current["source"] == snapshot["source"]
+        and current["job"] is snapshot["job"]
+    )
+
+
+def _commit_refreshed_preview(
+    snapshot: dict,
+    resolved: dict,
+) -> tuple[dict, int]:
+    with JOB_LOCK:
+        if not _refresh_snapshot_current_locked(snapshot):
+            raise PreviewRefreshConflict()
+        principal_id = snapshot["principal_id"]
+        stored = _store_remote_preview_locked(resolved, principal_id)
+        if stored is None:
+            raise RuntimeError("没有解析到可播放的远程视频流")
+        job = snapshot["job"]
+        if job:
+            job.set_preview(stored)
+        return stored, PREVIEW_REVISIONS[principal_id]
+
+
+def _commit_job_preview(
+    principal_id: str,
+    job: JobState,
+    preview: dict,
+    expected_revision: int,
+) -> dict | None:
+    with JOB_LOCK:
+        if _current_job_locked(principal_id) is not job:
+            return None
+        if job.cancel_event.is_set():
+            return None
+        if PREVIEW_REVISIONS.get(principal_id, 0) != expected_revision:
+            return None
+        stored = _store_remote_preview_locked(preview, principal_id)
+        job.set_preview(stored)
+        return stored
+
+
+def _current_refresh_result(snapshot: dict, committed_revision: int) -> dict:
+    with JOB_LOCK:
+        principal_id = snapshot["principal_id"]
+        if PREVIEW_REVISIONS.get(principal_id, 0) < committed_revision:
+            raise PreviewRefreshConflict()
+        try:
+            current = _refresh_binding_locked(principal_id)
+        except ValueError as exc:
+            raise PreviewRefreshConflict() from exc
+        if (
+            current["job"] is not snapshot["job"]
+            or current["source"] != snapshot["source"]
+        ):
+            raise PreviewRefreshConflict()
+        stored = get_remote_preview(principal_id)
+        if not stored or str(stored.get("source") or "") != snapshot["source"]:
+            raise PreviewRefreshConflict()
+        return stored
+
+
+def refresh_remote_preview(
+    principal_id: str = "local",
+    *,
+    source_validator=None,
+) -> dict:
+    snapshot = _refresh_snapshot(principal_id)
+    source = snapshot["source"]
+    if source_validator is not None and not source_validator(source):
+        raise PermissionError("同济录课仅限本地桌面版使用。")
+
+    key = (principal_id, source)
+    with PREVIEW_REFRESH_LOCK:
+        flight = PREVIEW_REFRESH_INFLIGHT.get(key)
+        leader = flight is None
+        if leader:
+            flight = _PreviewRefreshFlight()
+            PREVIEW_REFRESH_INFLIGHT[key] = flight
+
+    if not leader:
+        flight.done.wait()
+        if flight.error is not None:
+            raise flight.error
+        if flight.preview is None or not flight.revision:
+            raise PreviewRefreshConflict()
+        return _current_refresh_result(snapshot, flight.revision)
+
+    acquired = False
+    try:
+        acquired = PREVIEW_REFRESH_SLOTS.acquire(blocking=False)
+        if not acquired:
+            raise PreviewRefreshBusy()
+        resolved = pipeline.resolve_preview_streams(source, lambda _message: None)
+        if not resolved:
+            raise RuntimeError("没有解析到可播放的远程视频流")
+        resolved = pipeline._finalize_preview(resolved, source) or resolved
+        resolved["version"] = uuid.uuid4().hex[:12]
+        stored, revision = _commit_refreshed_preview(snapshot, resolved)
+        flight.preview = stored
+        flight.revision = revision
+    except BaseException as exc:
+        flight.error = exc
+    finally:
+        if acquired:
+            PREVIEW_REFRESH_SLOTS.release()
+        with PREVIEW_REFRESH_LOCK:
+            if PREVIEW_REFRESH_INFLIGHT.get(key) is flight:
+                PREVIEW_REFRESH_INFLIGHT.pop(key, None)
+        flight.done.set()
+
+    if flight.error is not None:
+        raise flight.error
+    assert flight.preview is not None
+    return flight.preview
 
 
 def open_local_dialog() -> str:
@@ -405,10 +796,11 @@ def cancel_current_job(message: str, principal_id: str = "local") -> bool:
         job = JOBS.get(principal_id)
         if principal_id == "local" and not job:
             job = CURRENT_JOB
-    if not job or job.status not in {"queued", "running"}:
-        return False
-    job.cancel(message)
-    return True
+        if not job or job.status not in {"queued", "running"}:
+            return False
+        job.cancel(message)
+        PREVIEW_REVISIONS[principal_id] = PREVIEW_REVISIONS.get(principal_id, 0) + 1
+        return True
 
 
 def _run_job_worker() -> None:
@@ -419,43 +811,65 @@ def _run_job_worker() -> None:
                 job.finish(error="任务已取消", cancelled=True)
                 continue
             job.start()
+            job.set_context(source=str(request.get("source") or ""))
+            with JOB_LOCK:
+                if _current_job_locked(principal_id) is not job or job.cancel_event.is_set():
+                    job.finish(error="任务已取消", cancelled=True)
+                    continue
+                preview_revision = PREVIEW_REVISIONS.get(principal_id, 0)
 
             def progress(value: int, message: str) -> None:
                 job.set_progress(value, message)
                 job.log(message)
 
             def on_workdir(workdir: str) -> None:
-                if job.cancel_event.is_set():
-                    return
-                job.set_context(workdir=workdir)
-                if principal_id == "local":
-                    with STATE_LOCK:
-                        APP_STATE["workdir"] = workdir
+                save_state = False
+                with JOB_LOCK:
+                    if (
+                        _current_job_locked(principal_id) is not job
+                        or job.cancel_event.is_set()
+                    ):
+                        return
+                    job.set_context(workdir=workdir)
+                    if principal_id == "local":
+                        with STATE_LOCK:
+                            APP_STATE["workdir"] = workdir
+                        save_state = True
+                    else:
+                        STORE.update_state(principal_id, workdir=workdir)
+                if save_state:
                     save_app_state()
-                else:
-                    STORE.update_state(principal_id, workdir=workdir)
 
             def on_video_ready(video_path: str, duration: float) -> None:
-                if job.cancel_event.is_set():
-                    return
-                job.set_context(video_path=video_path)
-                if principal_id == "local":
-                    with STATE_LOCK:
-                        APP_STATE["source"] = video_path
+                save_state = False
+                with JOB_LOCK:
+                    if (
+                        _current_job_locked(principal_id) is not job
+                        or job.cancel_event.is_set()
+                    ):
+                        return
+                    job.set_context(video_path=video_path)
+                    if principal_id == "local":
+                        with STATE_LOCK:
+                            APP_STATE["source"] = video_path
+                        save_state = True
+                    else:
+                        STORE.update_state(principal_id, source=video_path)
+                if save_state:
                     save_app_state()
-                else:
-                    STORE.update_state(principal_id, source=video_path)
 
             def on_preview_ready(preview: dict) -> None:
-                if job.cancel_event.is_set():
-                    return
-                set_remote_preview(preview, principal_id)
-                job.set_preview(
-                    stream_url="/api/video/preview",
-                    audio_url="/api/video/preview-audio"
-                    if preview.get("audio_url")
-                    else "",
+                stored_preview = dict(preview)
+                if job.source:
+                    stored_preview["source"] = job.source
+                committed = _commit_job_preview(
+                    principal_id,
+                    job,
+                    stored_preview,
+                    preview_revision,
                 )
+                if committed is None:
+                    job.log("已有更新的预览状态，已忽略本次解析结果")
 
             result = pipeline.process_video(
                 request,
@@ -471,22 +885,32 @@ def _run_job_worker() -> None:
             if job.cancel_event.is_set():
                 job.finish(error="任务已取消", cancelled=True)
                 continue
-            if principal_id == "local":
-                with STATE_LOCK:
-                    APP_STATE["source"] = result.get("video_path") or request.get(
-                        "source", ""
+            save_state = False
+            with JOB_LOCK:
+                if (
+                    _current_job_locked(principal_id) is not job
+                    or job.cancel_event.is_set()
+                ):
+                    job.finish(error="任务已取消", cancelled=True)
+                    continue
+                if principal_id == "local":
+                    with STATE_LOCK:
+                        APP_STATE["source"] = result.get("video_path") or request.get(
+                            "source", ""
+                        )
+                        APP_STATE["title"] = result.get("title", "")
+                        APP_STATE["workdir"] = result.get("workdir", "")
+                    save_state = True
+                else:
+                    STORE.update_state(
+                        principal_id,
+                        source=result.get("video_path") or request.get("source", ""),
+                        title=result.get("title", ""),
+                        workdir=result.get("workdir", ""),
                     )
-                    APP_STATE["title"] = result.get("title", "")
-                    APP_STATE["workdir"] = result.get("workdir", "")
+                job.finish(result=result)
+            if save_state:
                 save_app_state()
-            else:
-                STORE.update_state(
-                    principal_id,
-                    source=result.get("video_path") or request.get("source", ""),
-                    title=result.get("title", ""),
-                    workdir=result.get("workdir", ""),
-                )
-            job.finish(result=result)
         except pipeline.JobCancelled:
             job.log("任务已取消")
             job.finish(error="任务已取消", cancelled=True)
@@ -519,13 +943,27 @@ def start_job(
 ) -> JobState:
     global CURRENT_JOB
     with JOB_LOCK:
+        source = str(request.get("source") or "").strip()
+        existing_preview = get_remote_preview(principal_id)
+        keep_preview = bool(
+            existing_preview
+            and source
+            and str(existing_preview.get("source") or "").strip() == source
+        )
         previous = JOBS.get(principal_id)
         if previous and previous.status in {"queued", "running"}:
             previous.cancel("检测到新任务，正在取消旧任务")
         job = JobState()
+        job.set_context(source=source)
         JOBS[principal_id] = job
         if principal_id == "local":
             CURRENT_JOB = job
+        stored_preview = _store_remote_preview_locked(
+            existing_preview if keep_preview else None,
+            principal_id,
+        )
+        if stored_preview:
+            job.set_preview(stored_preview)
         config = config or (
             STORE.resolve_config(principal_id)
             if principal_id != "local"
@@ -536,7 +974,6 @@ def start_job(
             if principal_id != "local"
             else pipeline.OUTPUT_DIR
         )
-    set_remote_preview(None, principal_id)
     _ensure_job_worker()
     JOB_QUEUE.put((principal_id, job, dict(request), config, output_root))
     return job
@@ -830,6 +1267,45 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.send_json({"error": "无法连接同济专用 Edge，请关闭专用窗口后重试。"}, 500)
 
+    def _refresh_video_preview(self):
+        try:
+            refresh_remote_preview(
+                self.principal_id,
+                source_validator=lambda source: (
+                    not tongji.is_tongji_look_url(source)
+                    or self._tongji_allowed()
+                ),
+            )
+        except PermissionError as exc:
+            self.send_json({"error": str(exc)}, 403)
+            return
+        except PreviewRefreshConflict as exc:
+            self.send_json(
+                {"error": str(exc), "code": "preview_changed"},
+                HTTPStatus.CONFLICT,
+            )
+            return
+        except PreviewRefreshBusy as exc:
+            self.send_json(
+                {"error": str(exc), "code": "preview_busy"},
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
+        except tongji.TongjiError as exc:
+            status = HTTPStatus.UNAUTHORIZED if exc.code == "login" else HTTPStatus.BAD_GATEWAY
+            self.send_json({"error": str(exc), "code": exc.code}, status)
+            return
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        except Exception:
+            self.send_json(
+                {"error": "远程播放地址已失效，请使用本地文件或重新打开链接。"},
+                HTTPStatus.BAD_GATEWAY,
+            )
+            return
+        self.send_json(state_snapshot(self.principal_id))
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
@@ -969,14 +1445,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": str(exc)}, 400)
             return
 
-        cancel_current_job("检测到新视频，正在取消旧任务", self.principal_id)
-        STORE.update_state(
-            self.principal_id,
-            source=target,
-            title=title,
-            workdir="",
-        )
-        set_remote_preview(None, self.principal_id)
+        with JOB_LOCK:
+            cancel_current_job("检测到新视频，正在取消旧任务", self.principal_id)
+            STORE.update_state(
+                self.principal_id,
+                source=target,
+                title=title,
+                workdir="",
+            )
+            set_remote_preview(None, self.principal_id)
         self.send_json(state_snapshot(self.principal_id), 201)
 
     def receive_material_upload(self, parsed) -> None:
@@ -1096,6 +1573,9 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/api/tongji/login", "/api/tongji/logout"):
                 return self._tongji_action(tongji.launch_login_browser if path.endswith("/login")
                                            else tongji.clear_login_session)
+            if path == "/api/video/preview/refresh":
+                self._refresh_video_preview()
+                return
             if path == "/api/select-video":
                 self.send_json(
                     {"error": "网页模式不支持打开服务器本机文件，请直接上传视频"},
@@ -1116,16 +1596,17 @@ class Handler(BaseHTTPRequestHandler):
                 title = str(payload.get("title") or "").strip()
                 if not title:
                     title = "远程录播课程"
-                previous = STORE.get_state(self.principal_id)["source"]
-                if source != previous:
-                    cancel_current_job(
-                        "检测到新视频，正在取消旧任务", self.principal_id
-                    )
-                state_changes = {"source": source, "title": title}
-                if source != previous:
-                    state_changes["workdir"] = ""
-                STORE.update_state(self.principal_id, **state_changes)
-                set_remote_preview(None, self.principal_id)
+                with JOB_LOCK:
+                    previous = STORE.get_state(self.principal_id)["source"]
+                    if source != previous:
+                        cancel_current_job(
+                            "检测到新视频，正在取消旧任务", self.principal_id
+                        )
+                    state_changes = {"source": source, "title": title}
+                    if source != previous:
+                        state_changes["workdir"] = ""
+                    STORE.update_state(self.principal_id, **state_changes)
+                    set_remote_preview(None, self.principal_id)
                 self.send_json(state_snapshot(self.principal_id))
             elif path == "/api/process":
                 state = STORE.get_state(self.principal_id)
@@ -1320,13 +1801,23 @@ class Handler(BaseHTTPRequestHandler):
         if not preview:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
-        url = str(preview.get("audio_url" if kind == "audio" else "video_url") or "")
+        query = parse_qs(urlparse(self.path).query)
+        quality_id = (query.get("quality") or [""])[0]
+        selected = _select_preview_quality(preview, quality_id)
+        if not selected:
+            self.send_error(HTTPStatus.BAD_REQUEST, "Unknown preview quality")
+            return
+        url = str(
+            selected.get("audio_url" if kind == "audio" else "video_url") or ""
+        )
         if not url:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
 
         headers = dict(
-            preview.get("audio_headers" if kind == "audio" else "headers") or {}
+            selected.get("audio_headers" if kind == "audio" else "headers")
+            or preview.get("audio_headers" if kind == "audio" else "headers")
+            or {}
         )
         range_header = self.headers.get("Range", "")
         if range_header:

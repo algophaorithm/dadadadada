@@ -63,6 +63,16 @@
             <button id="empty-open-video" class="secondary-button" type="button">选择视频</button>
           </div>
 
+          <div id="video-failure" class="video-failure" role="alert" hidden>
+            <strong id="video-failure-title">远程视频暂时无法播放</strong>
+            <p id="video-failure-message"></p>
+            <div class="video-failure-actions">
+              <button id="video-failure-primary" class="primary-button" type="button"></button>
+              <button id="video-failure-secondary" class="secondary-button" type="button" hidden></button>
+              <button id="video-failure-close" class="secondary-button" type="button">关闭</button>
+            </div>
+          </div>
+
           <div class="video-controls">
             <button id="play-toggle" class="icon-button" type="button" aria-label="播放视频">
               <i data-lucide="play" aria-hidden="true"></i>
@@ -76,6 +86,17 @@
                 <i data-lucide="volume-2" aria-hidden="true"></i>
               </button>
             </div>
+            <select id="quality-select" class="player-select quality-select" aria-label="视频清晰度" title="清晰度">
+              <option value="source">原画</option>
+            </select>
+            <select id="playback-rate" class="player-select rate-select" aria-label="播放倍速" title="播放倍速">
+              <option value="0.75">0.75x</option>
+              <option value="1" selected>1x</option>
+              <option value="1.25">1.25x</option>
+              <option value="1.5">1.5x</option>
+              <option value="1.75">1.75x</option>
+              <option value="2">2x</option>
+            </select>
             <button id="fullscreen" class="icon-button" type="button" aria-label="全屏">
               <i data-lucide="maximize" aria-hidden="true"></i>
             </button>
